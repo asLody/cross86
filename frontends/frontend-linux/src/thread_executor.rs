@@ -1,5 +1,7 @@
 use alloc::boxed::Box;
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
 
 use backend_aarch64::BackendError;
 use runtime::context::GuestContext;
@@ -17,7 +19,6 @@ const EXIT_RUNTIME_FAILURE: i32 = 126;
 const EXIT_GUEST_FAULT: i32 = 125;
 const EXIT_UNHANDLED_SYSCALL: i32 = 38;
 const HOST_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
-const HOST_THREAD_GUARD_BYTES: usize = 4096;
 const BASE_HOST_THREAD_CLONE_FLAGS: usize = abi::CLONE_VM
     | abi::CLONE_FS
     | abi::CLONE_FILES
@@ -26,10 +27,31 @@ const BASE_HOST_THREAD_CLONE_FLAGS: usize = abi::CLONE_VM
     | abi::CLONE_THREAD;
 const VFORK_BLOCK_MASK: u64 = !0;
 
-struct ThreadStart {
+struct HostStack {
+    base: *mut c_void,
+    len: usize,
+}
+
+impl HostStack {
+    fn top(&self) -> *mut c_void {
+        self.base.wrapping_byte_add(self.len)
+    }
+}
+
+struct CloneResources {
     runtime: LinuxSharedRuntime,
+    stack: HostStack,
+}
+
+struct ThreadStart {
+    resources: CloneResources,
     thread: crate::LinuxThread,
     guest: GuestContext,
+}
+
+enum GuestExit {
+    Thread(i32),
+    Group(i32),
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -45,16 +67,15 @@ pub(crate) struct LinuxThreadExecutor<'a> {
     debugger: Option<DebugSession>,
     pending_debug_step: Option<PendingDebugStep>,
     next_debug_stop: Option<DebuggerStop>,
+    clone_resources: Option<NonNull<CloneResources>>,
 }
 
 unsafe extern "C" fn async_signal_driver(driver: *mut c_void, guest: *mut GuestContext) -> ! {
-    let executor = unsafe {
-        // SAFETY: run() publishes its stable executor address for this host
-        // thread and remains suspended while the signal driver is active.
-        &mut *driver.cast::<LinuxThreadExecutor<'static>>()
-    };
-    debug_assert_eq!(guest, &mut executor.guest as *mut GuestContext);
-    executor.drive()
+    // SAFETY: run() keeps this slot on the suspended host stack. The signal
+    // driver either resumes the interrupted code or takes the same exit path.
+    let slot = unsafe { &mut *driver.cast::<Option<LinuxThreadExecutor<'static>>>() };
+    debug_assert_eq!(Some(guest), slot.as_mut().map(|exec| &raw mut exec.guest));
+    LinuxThreadExecutor::drive_to_exit(slot)
 }
 
 impl<'a> LinuxThreadExecutor<'a> {
@@ -70,6 +91,7 @@ impl<'a> LinuxThreadExecutor<'a> {
             debugger: None,
             pending_debug_step: None,
             next_debug_stop: None,
+            clone_resources: None,
         }
     }
 
@@ -80,19 +102,43 @@ impl<'a> LinuxThreadExecutor<'a> {
 
     pub(crate) fn run(mut self) -> ! {
         self.init_thread();
-        let driver = (&mut self as *mut Self).cast::<c_void>();
-        self.runner.bind_async_driver(driver, async_signal_driver);
         let resume = self.debugger_stop(DebuggerStop::Entry);
         self.apply_debugger_resume(DebuggerStop::Entry, resume);
 
-        self.drive()
+        let mut slot = Some(self);
+        let driver = (&raw mut slot).cast::<c_void>();
+        let executor = slot.as_ref().unwrap_or_else(|| unreachable!());
+        executor
+            .runner
+            .bind_async_driver(driver, async_signal_driver);
+        Self::drive_to_exit(&mut slot)
     }
 
-    fn drive(&mut self) -> ! {
+    fn drive_to_exit(slot: &mut Option<Self>) -> ! {
+        let executor = slot.as_mut().unwrap_or_else(|| unreachable!());
+        let exit = executor.drive();
+        let mask = u64::MAX;
+        if hostcalls::rt_sigprocmask(
+            abi::SIG_SETMASK,
+            &mask,
+            core::ptr::null_mut(),
+            size_of::<u64>(),
+        )
+        .is_err()
+        {
+            hostcalls::exit_group(EXIT_RUNTIME_FAILURE);
+        }
+        // Once host signals are blocked, no new driver can borrow the runner
+        // or use the signal stack while its owner is being destroyed.
+        let executor = slot.take().unwrap_or_else(|| unreachable!());
+        executor.finish(exit)
+    }
+
+    fn drive(&mut self) -> GuestExit {
         loop {
             match self.next_run_state() {
-                Ok(LinuxRunState::ProcessExited(code)) => self.finish_process(code),
-                Ok(LinuxRunState::ThreadExited(code)) => self.finish_thread(code),
+                Ok(LinuxRunState::ProcessExited(code)) => return GuestExit::Group(code),
+                Ok(LinuxRunState::ThreadExited(code)) => return GuestExit::Thread(code),
                 Ok(LinuxRunState::Clone {
                     request, orig_rax, ..
                 }) => {
@@ -263,29 +309,52 @@ impl<'a> LinuxThreadExecutor<'a> {
         }
     }
 
-    fn finish_process(&mut self, code: i32) -> ! {
-        let process = self.runner.process().clone();
-        let thread = self.runner.thread().clone();
-        crate::robust::cleanup_exiting_thread(&process, &thread);
-        process.unregister_thread(thread.identity().tid);
-        self.runtime.runtime().shutdown_code_cache();
-        if thread.identity().pid == thread.identity().tid {
-            snap::unregister_process(&process, thread.identity().pid);
-        }
-        thread.clear_child_tid_on_exit(&process);
-        hostcalls::exit_group(code);
-    }
-
-    fn finish_thread(&mut self, code: i32) -> ! {
-        let process = self.runner.process().clone();
-        let thread = self.runner.thread().clone();
-        crate::robust::cleanup_exiting_thread(&process, &thread);
-        process.unregister_thread(thread.identity().tid);
-        if !process.has_registered_threads() {
+    fn finish(self, exit: GuestExit) -> ! {
+        let (code, group) = match exit {
+            GuestExit::Thread(code) => (code, false),
+            GuestExit::Group(code) => (code, true),
+        };
+        let process = self.runner.process();
+        let thread = self.runner.thread();
+        let identity = thread.identity();
+        crate::robust::cleanup_exiting_thread(process, thread);
+        process.unregister_thread(identity.tid);
+        if group || !process.has_registered_threads() {
             self.runtime.runtime().shutdown_code_cache();
         }
-        thread.clear_child_tid_on_exit(&process);
-        hostcalls::exit_thread(code);
+        if group && identity.pid == identity.tid {
+            snap::unregister_process(process, identity.pid);
+        }
+        // The guest can replace or cancel CLONE_CHILD_CLEARTID. Let the
+        // kernel clear the final slot once, after the stack has gone away.
+        let clear_tid = thread
+            .clear_child_tid()
+            .map_or(core::ptr::null_mut(), |addr| {
+                guest_tid_slot_ptr(process, addr)
+            });
+        if hostcalls::set_tid_address(clear_tid).is_err() {
+            thread.clear_child_tid_on_exit(process);
+        }
+        let resources = self.clone_resources;
+        drop(self);
+
+        let stack = resources.map(|resources| {
+            // SAFETY: thread_entry keeps the owner in ManuallyDrop on this
+            // stack. The runner is gone and this path never resumes it.
+            let CloneResources { runtime, stack } = unsafe { resources.read() };
+            drop(runtime);
+            stack
+        });
+        allocator::release_thread_cache();
+        if let Some(stack) = stack {
+            // SAFETY: only cloned tasks own such a mapping. No further Rust
+            // code, signal handlers or destructors can run on this stack.
+            unsafe { hostcalls::unmap_stack_and_exit(stack.base, stack.len, code, group) }
+        }
+        if group {
+            hostcalls::exit_group(code)
+        }
+        hostcalls::exit_thread(code)
     }
 
     fn clone_spawner(&mut self) -> CloneSpawner<'a, '_> {
@@ -364,23 +433,32 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
         let clone_child = self.runner.setup_clone_child(self.guest, request)?;
         let (_, thread, child_guest) = clone_child.into_parts();
 
-        if !request.is_thread() {
+        if !request.is_thread() && !request.uses_shared_host_vm() {
             return self.spawn_process_clone(process, request, thread, child_guest);
         }
 
+        let flags = if request.is_thread() {
+            host_thread_clone_flags(request)
+        } else {
+            request.host_process_clone_flags()
+        };
+        let stack = alloc_stack()?;
+        let stack_top = stack.top();
         let start = Box::new(ThreadStart {
-            runtime: self.runtime.clone(),
+            resources: CloneResources {
+                runtime: self.runtime.clone(),
+                stack,
+            },
             thread,
             guest: child_guest,
         });
 
         let parent_tid = guest_tid_slot_ptr(&process, request.parent_tid);
         let child_tid_slot = guest_tid_slot_ptr(&process, request.child_tid);
-        let (stack_base, stack_len, stack_top) = alloc_stack()?;
         let start_ptr = Box::into_raw(start).cast::<c_void>();
         let child_tid = match unsafe {
             hostcalls::spawn_host_thread(
-                host_thread_clone_flags(request),
+                flags,
                 stack_top,
                 parent_tid,
                 child_tid_slot,
@@ -390,16 +468,21 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
         } {
             Ok(child_tid) => child_tid,
             Err(errno) => {
-                unsafe {
-                    drop(Box::from_raw(start_ptr.cast::<ThreadStart>()));
-                }
-                let _ = hostcalls::munmap(stack_base, stack_len);
+                // No child took ownership of the allocation or the stack.
+                let start = unsafe { Box::from_raw(start_ptr.cast::<ThreadStart>()) };
+                let stack = &start.resources.stack;
+                let _ = hostcalls::munmap(stack.base, stack.len);
                 return Err(errno);
             }
         };
 
-        if request.writes_parent_tid() {
-            write_tid(&process, request.parent_tid, child_tid)?;
+        // CLONE_PARENT_SETTID already published the TID before the child
+        // started. A second write could race a fast child's exit and undo
+        // the kernel's clear when both flags refer to the same address.
+        if !request.is_thread()
+            && let Some(option) = ptrace_clone_option(request)
+        {
+            snap::inherit_ptrace_state(&process, hostcalls::getpid(), child_tid, option);
         }
         request.apply_parent_result(self.guest, child_tid);
         Ok(())
@@ -415,17 +498,6 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
         let parent_tid = guest_tid_slot_ptr(&process, request.parent_tid);
         let child_tid = guest_tid_slot_ptr(&process, request.child_tid);
         let vfork_barrier = request.is_vfork().then(create_vfork_barrier).transpose()?;
-
-        if request.uses_shared_host_vm() {
-            return self.spawn_shared_vm_process_clone(
-                request,
-                parent_tid,
-                child_tid,
-                vfork_barrier,
-                child_thread,
-                child_guest,
-            );
-        }
 
         let flag_recipes_guard = backend_aarch64::lock_flag_recipe_pool_for_fork();
         let clone_result = unsafe {
@@ -474,63 +546,6 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
         }
     }
 
-    fn spawn_shared_vm_process_clone(
-        &mut self,
-        request: LinuxCloneRequest,
-        parent_tid: *mut u32,
-        child_tid: *mut u32,
-        vfork_barrier: Option<(i32, i32)>,
-        child_thread: crate::LinuxThread,
-        child_guest: GuestContext,
-    ) -> Result<(), i32> {
-        let start = Box::new(ThreadStart {
-            runtime: self.runtime.clone(),
-            thread: child_thread,
-            guest: child_guest,
-        });
-        let (stack_base, stack_len, stack_top) = alloc_stack()?;
-        let start_ptr = Box::into_raw(start).cast::<c_void>();
-
-        match unsafe {
-            hostcalls::spawn_host_process_on_stack(
-                request.host_process_clone_flags(),
-                stack_top,
-                parent_tid,
-                child_tid,
-                process_clone_entry,
-                start_ptr,
-            )
-        } {
-            Ok(child_pid) => {
-                if let Some(option) = ptrace_clone_option(request) {
-                    snap::inherit_ptrace_state(
-                        self.runner.process(),
-                        hostcalls::getpid(),
-                        child_pid,
-                        option,
-                    );
-                }
-                if let Some((read_fd, write_fd)) = vfork_barrier {
-                    hostcalls::close_quietly(write_fd);
-                    wait_for_vfork_child(read_fd);
-                }
-                request.apply_parent_result(self.guest, child_pid);
-                Ok(())
-            }
-            Err(errno) => {
-                if let Some((read_fd, write_fd)) = vfork_barrier {
-                    hostcalls::close_quietly(read_fd);
-                    hostcalls::close_quietly(write_fd);
-                }
-                unsafe {
-                    drop(Box::from_raw(start_ptr.cast::<ThreadStart>()));
-                }
-                let _ = hostcalls::munmap(stack_base, stack_len);
-                Err(errno)
-            }
-        }
-    }
-
     fn validate(&self, process: &LinuxProcess, request: LinuxCloneRequest) -> Result<(), i32> {
         if request.requests_pidfd()
             || request.set_tid != 0
@@ -558,7 +573,9 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
             return Err(abi::EPERM);
         }
         if request.writes_parent_tid() {
-            check_tid_slot(process, request.parent_tid)?;
+            process
+                .with_host_memory_range(request.parent_tid, 4, crate::MappingPerms::WRITE, |_| ())
+                .map_err(|_| abi::EFAULT)?;
         }
         if request.writes_child_tid() || request.clears_child_tid() {
             check_tid_slot(process, request.child_tid)?;
@@ -648,24 +665,19 @@ fn wait_for_vfork_child(read_fd: i32) {
 }
 
 unsafe extern "C" fn thread_entry(arg: *mut c_void) -> ! {
-    let start = unsafe { Box::from_raw(arg.cast::<ThreadStart>()) };
+    // SAFETY: successful clone transfers the start allocation to this task.
     let ThreadStart {
-        runtime,
+        resources,
         thread,
         guest,
-    } = *start;
+    } = unsafe { *Box::from_raw(arg.cast::<ThreadStart>()) };
+    let mut resources = ManuallyDrop::new(resources);
+    let owner = NonNull::from(&mut *resources);
+    let runtime = &resources.runtime;
     let runner = runtime.new_runner_for_thread(thread);
-    LinuxThreadExecutor::new(&runtime, runner, guest).run()
-}
-
-unsafe extern "C" fn process_clone_entry(arg: *mut c_void) -> ! {
-    let start = unsafe { Box::from_raw(arg.cast::<ThreadStart>()) };
-    let ThreadStart {
-        runtime,
-        thread,
-        guest,
-    } = *start;
-    resume_shared_vm_clone_child(runtime, thread, guest)
+    let mut executor = LinuxThreadExecutor::new(runtime, runner, guest);
+    executor.clone_resources = Some(owner);
+    executor.run()
 }
 
 fn resume_process_clone_child(
@@ -680,15 +692,6 @@ fn resume_process_clone_child(
     runner.thread_mut().refresh_identity_from_host();
     process.reset_threads_after_fork_child(runner.thread());
     runner.thread().write_child_tid_on_start(&process);
-    LinuxThreadExecutor::new(&runtime, runner, guest).run()
-}
-
-fn resume_shared_vm_clone_child(
-    runtime: LinuxSharedRuntime,
-    thread: crate::LinuxThread,
-    guest: GuestContext,
-) -> ! {
-    let runner = runtime.new_runner_for_thread(thread);
     LinuxThreadExecutor::new(&runtime, runner, guest).run()
 }
 
@@ -715,21 +718,13 @@ fn is_valid_guest_tls(tls: u64) -> bool {
     tls < (1_u64 << 47)
 }
 
-fn write_tid(process: &LinuxProcess, guest_addr: u64, tid: u64) -> Result<(), i32> {
-    if guest_addr == 0 {
-        return Err(abi::EFAULT);
-    }
-    process
-        .write_memory(guest_addr, &(tid as u32).to_le_bytes())
-        .map_err(|_| abi::EFAULT)
-}
-
 fn guest_errno(errno: i32) -> u64 {
     (-(errno as i64)) as u64
 }
 
-fn alloc_stack() -> Result<(*mut c_void, usize, *mut c_void), i32> {
-    let stack_len = HOST_THREAD_GUARD_BYTES + HOST_THREAD_STACK_BYTES;
+fn alloc_stack() -> Result<HostStack, i32> {
+    let guard = hostcalls::page_size() as usize;
+    let stack_len = guard + HOST_THREAD_STACK_BYTES;
     let stack_base = hostcalls::mmap(
         core::ptr::null_mut(),
         stack_len,
@@ -738,12 +733,14 @@ fn alloc_stack() -> Result<(*mut c_void, usize, *mut c_void), i32> {
         -1,
         0,
     )?;
-    if let Err(errno) = hostcalls::mprotect(stack_base, HOST_THREAD_GUARD_BYTES, abi::PROT_NONE) {
+    if let Err(errno) = hostcalls::mprotect(stack_base, guard, abi::PROT_NONE) {
         let _ = hostcalls::munmap(stack_base, stack_len);
         return Err(errno);
     }
-    let stack_top = (stack_base as usize + stack_len) as *mut c_void;
-    Ok((stack_base, stack_len, stack_top))
+    Ok(HostStack {
+        base: stack_base,
+        len: stack_len,
+    })
 }
 
 #[cfg(test)]

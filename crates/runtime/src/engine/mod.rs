@@ -219,6 +219,22 @@ pub struct EngineThread<'a, B, F, T> {
     pending_code_write: PendingCodeWrite,
 }
 
+impl<B, F, T> Drop for EngineThread<'_, B, F, T> {
+    fn drop(&mut self) {
+        // Weak handles keep their allocations alive until the next code
+        // invalidation, which may never occur in a thread creation loop.
+        let cache = Arc::as_ptr(&self.ret_cache);
+        self.engine
+            .ret_caches
+            .lock()
+            .retain(|entry| entry.as_ptr() != cache);
+        self.engine
+            .callret_stacks
+            .lock()
+            .retain(|entry| !entry.refers_to(&self.callret_stack));
+    }
+}
+
 impl<B, F> Engine<B, F> {
     #[must_use]
     #[inline]

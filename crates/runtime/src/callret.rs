@@ -198,6 +198,10 @@ pub(crate) struct CallRetStackHandle {
 }
 
 impl CallRetStackHandle {
+    pub(crate) fn refers_to(&self, stack: &CallRetStack) -> bool {
+        core::ptr::addr_eq(self.storage.as_ptr(), Arc::as_ptr(&stack.storage))
+    }
+
     #[inline]
     pub(crate) fn invalidate(&self) -> bool {
         let Some(storage) = self.storage.upgrade() else {

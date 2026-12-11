@@ -2321,6 +2321,27 @@ fn reusable_range_invalidation_recompiles_changed_code() {
 }
 
 #[test]
+fn exiting_threads_remove_their_cache_registrations_without_invalidation() {
+    let engine: Engine<MockBackend, TestFrontend> = Engine::new(
+        MockBackend::default(),
+        TestFrontend,
+        EngineConfig::default(),
+        test_code_heap(),
+    );
+    let live = engine.new_thread(TestFrontend);
+    for _ in 0..64 {
+        drop(engine.new_thread(TestFrontend));
+    }
+    assert_eq!(engine.ret_caches.lock().len(), 1);
+    assert_eq!(engine.callret_stacks.lock().len(), 1);
+    assert!(Arc::ptr_eq(&engine.live_ret_caches()[0], &live.ret_cache));
+    assert!(engine.callret_stacks.lock()[0].refers_to(&live.callret_stack));
+    drop(live);
+    assert!(engine.ret_caches.lock().is_empty());
+    assert!(engine.callret_stacks.lock().is_empty());
+}
+
+#[test]
 fn invalidation_revokes_registered_callret_stacks() {
     let engine: Engine<MockBackend, TestFrontend> = Engine::new(
         MockBackend::default(),

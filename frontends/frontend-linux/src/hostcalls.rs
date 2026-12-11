@@ -1942,6 +1942,12 @@ pub fn set_robust_list(head: *mut c_void, len: usize) -> Result<(), i32> {
         .map_err(rawsys_errno)
 }
 
+pub(crate) fn set_tid_address(address: *mut u32) -> Result<(), i32> {
+    unsafe { rawsys_linux::syscall!(rawsys_linux::Sysno::set_tid_address, address) }
+        .map(|_| ())
+        .map_err(rawsys_errno)
+}
+
 pub fn dup2(oldfd: i32, newfd: i32) -> Result<i32, i32> {
     if oldfd == newfd {
         return fcntl(oldfd, 1, 0).map(|_| newfd);
@@ -1990,6 +1996,8 @@ pub unsafe fn spawn_host_thread(
     entry: HostThreadEntry,
     arg: *mut c_void,
 ) -> Result<u64, i32> {
+    // Each task sharing the VM needs its own allocator cache, including
+    // CLONE_VM children outside the parent's thread group.
     let flags = flags | abi::CLONE_SETTLS;
     let child_stack = (stack_top as usize)
         .checked_sub(core::mem::size_of::<usize>() * 2)
@@ -2014,50 +2022,6 @@ pub unsafe fn spawn_host_thread(
             in("x1") child_stack,
             in("x2") parent_tid,
             in("x3") child_stack,
-            in("x4") child_tid,
-            lateout("x8") _,
-            clobber_abi("C"),
-        );
-    }
-
-    if result < 0 {
-        Err((-result) as i32)
-    } else {
-        Ok(result as u64)
-    }
-}
-
-pub unsafe fn spawn_host_process_on_stack(
-    flags: usize,
-    stack_top: *mut c_void,
-    parent_tid: *mut u32,
-    child_tid: *mut u32,
-    entry: HostThreadEntry,
-    arg: *mut c_void,
-) -> Result<u64, i32> {
-    let child_stack = (stack_top as usize)
-        .checked_sub(core::mem::size_of::<usize>() * 2)
-        .ok_or(abi::EINVAL)? as *mut usize;
-    unsafe {
-        child_stack.write(arg as usize);
-        child_stack.add(1).write(entry as usize);
-    }
-
-    let result: i64;
-    unsafe {
-        asm!(
-            "mov x8, {sys_clone}",
-            "svc #0",
-            "cbnz x0, 2f",
-            "ldr x0, [sp]",
-            "ldr x16, [sp, #8]",
-            "br x16",
-            "2:",
-            sys_clone = const rawsys_linux::Sysno::clone as usize,
-            inlateout("x0") flags => result,
-            in("x1") child_stack,
-            in("x2") parent_tid,
-            in("x3") core::ptr::null_mut::<c_void>(),
             in("x4") child_tid,
             lateout("x8") _,
             clobber_abi("C"),
@@ -2166,6 +2130,39 @@ pub fn exit_thread(code: i32) -> ! {
     }
 }
 
+/// # Safety
+/// The mapping must be the caller's private stack, including its guard.
+/// Signals must be blocked and all thread cleanup must have completed.
+pub(crate) unsafe fn unmap_stack_and_exit(
+    base: *mut c_void,
+    len: usize,
+    code: i32,
+    group: bool,
+) -> ! {
+    let syscall = if group {
+        rawsys_linux::Sysno::exit_group
+    } else {
+        rawsys_linux::Sysno::exit
+    };
+    // Keep both syscalls in one block. Once munmap succeeds even a spill
+    // or a function epilogue would access a stack we no longer own.
+    unsafe {
+        asm!(
+            "svc #0",
+            "mov x0, x2",
+            "mov x8, x3",
+            "svc #0",
+            "brk #0",
+            in("x0") base,
+            in("x1") len,
+            in("x2") code as usize,
+            in("x3") syscall as usize,
+            in("x8") rawsys_linux::Sysno::munmap as usize,
+            options(noreturn, nostack),
+        );
+    }
+}
+
 fn read_exact_or_eof(fd: i32, buf: &mut [u8]) -> Result<bool, i32> {
     let mut offset = 0;
     while offset < buf.len() {
@@ -2199,18 +2196,36 @@ mod tests {
         | libc::CLONE_SYSVSEM
         | libc::CLONE_THREAD) as usize;
 
+    struct TestThread {
+        base: *mut c_void,
+        len: usize,
+        done: AtomicU32,
+    }
+
     unsafe extern "C" fn test_thread_entry(arg: *mut c_void) -> ! {
-        let ready = unsafe { &*(arg.cast::<AtomicU32>()) };
-        ready.store(1, Ordering::Release);
-        exit_thread(0)
+        let task = unsafe { &*arg.cast::<TestThread>() };
+        let mask = u64::MAX;
+        if rt_sigprocmask(
+            abi::SIG_SETMASK,
+            &mask,
+            core::ptr::null_mut(),
+            size_of::<u64>(),
+        )
+        .is_err()
+            || set_tid_address(task.done.as_ptr()).is_err()
+        {
+            exit_thread(1);
+        }
+        unsafe { unmap_stack_and_exit(task.base, task.len, 0, false) }
     }
 
     #[test]
-    fn spawn_host_thread_runs_child_entry() {
-        let ready = AtomicU32::new(0);
+    fn host_thread_unmaps_its_stack_before_clearing_the_final_tid() {
         let stack_len = 1024 * 1024;
+        // Keep the mapping away from the ordinary mmap area so concurrent
+        // tests are unlikely to reuse the range before mincore checks it.
         let stack = mmap(
-            core::ptr::null_mut(),
+            0x6000_1230_0000_usize as *mut c_void,
             stack_len,
             abi::PROT_READ | abi::PROT_WRITE,
             abi::MAP_PRIVATE | abi::MAP_ANON,
@@ -2219,27 +2234,41 @@ mod tests {
         )
         .unwrap_or_else(|errno| panic!("stack mmap failed: {errno}"));
         let stack_top = (stack as usize + stack_len) as *mut c_void;
+        let original = AtomicU32::new(0);
+        let task = TestThread {
+            base: stack,
+            len: stack_len,
+            done: AtomicU32::new(1),
+        };
 
         let tid = unsafe {
             spawn_host_thread(
-                TEST_THREAD_CLONE_FLAGS,
+                TEST_THREAD_CLONE_FLAGS
+                    | crate::LinuxCloneFlags::PARENT_SETTID.bits() as usize
+                    | crate::LinuxCloneFlags::CHILD_CLEARTID.bits() as usize,
                 stack_top,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
+                original.as_ptr(),
+                original.as_ptr(),
                 test_thread_entry,
-                (&ready as *const AtomicU32).cast_mut().cast::<c_void>(),
+                core::ptr::from_ref(&task).cast_mut().cast(),
             )
         }
         .unwrap_or_else(|errno| panic!("spawn_host_thread failed: {errno}"));
         assert!(tid > 0);
 
-        for _ in 0..100 {
-            if ready.load(Ordering::Acquire) == 1 {
+        for _ in 0..1000 {
+            if task.done.load(Ordering::Acquire) == 0 {
+                assert_eq!(original.load(Ordering::Acquire), tid as u32);
+                let mut pages = [0_u8; 256];
+                assert_eq!(
+                    mincore(stack, stack_len, pages.as_mut_ptr()),
+                    Err(abi::ENOMEM)
+                );
                 return;
             }
             thread::sleep(Duration::from_millis(1));
         }
 
-        panic!("spawned host thread did not signal readiness");
+        panic!("host thread did not clear its final TID");
     }
 }

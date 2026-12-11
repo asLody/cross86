@@ -215,6 +215,17 @@ impl ThreadCache {
         unsafe { self.blocks.get().write(SizeClassCache::new()) };
         self.owner.store(0, Ordering::Relaxed);
     }
+
+    // Only the owning thread may drain its lists, after its final allocation.
+    unsafe fn release(&self, heap: &mut HeapState) {
+        let blocks = unsafe { &mut *self.blocks.get() };
+        for class in 0..CACHE_CLASSES {
+            while let Some(block) = blocks.pop(class) {
+                heap.release(block, SizeClassCache::layout_of(class));
+            }
+        }
+        self.owner.store(0, Ordering::Release);
+    }
 }
 
 // A cache is accessed only by the host thread that claimed its owner key.
@@ -428,6 +439,26 @@ static GLOBAL_ALLOCATOR: LinuxHostAllocator = LinuxHostAllocator::new();
 pub(crate) fn reset_global_allocator_after_process_clone() {
     unsafe {
         GLOBAL_ALLOCATOR.reset_after_process_clone();
+    }
+}
+
+pub(crate) fn release_thread_cache() {
+    #[cfg(not(test))]
+    {
+        let pointer = host_thread_pointer();
+        if pointer & THREAD_CACHE_POINTER_TAG == 0 {
+            return;
+        }
+        let blocks = pointer & !THREAD_CACHE_POINTER_TAG;
+        if let Some(cache) = GLOBAL_ALLOCATOR
+            .thread_caches
+            .iter()
+            .find(|cache| cache.blocks.get().addr() == blocks)
+        {
+            set_host_thread_pointer(0);
+            // SAFETY: the exiting thread owns this cache and has blocked signals.
+            unsafe { cache.release(&mut GLOBAL_ALLOCATOR.lock()) };
+        }
     }
 }
 
@@ -650,6 +681,25 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exiting_thread_recycles_cached_blocks_and_releases_the_slot() {
+        let allocator = new_linux_host_allocator();
+        let cache = &allocator.thread_caches[0];
+        cache.owner.store(42, Ordering::Relaxed);
+        let mut heap = allocator.lock();
+        for class in [0, LINEAR_CACHE_CLASSES, CACHE_CLASSES - 1] {
+            let layout = SizeClassCache::layout_of(class);
+            let block = NonNull::new(heap.allocate(layout)).unwrap_or_else(|| unreachable!());
+            assert!(unsafe { &mut *cache.blocks.get() }.push(class, block, 1));
+        }
+        unsafe { cache.release(&mut heap) };
+        assert_eq!(cache.owner.load(Ordering::Acquire), 0);
+        for class in [0, LINEAR_CACHE_CLASSES, CACHE_CLASSES - 1] {
+            assert_eq!(unsafe { &*cache.blocks.get() }.depths[class], 0);
+            assert_eq!(heap.cache.depths[class], 1);
+        }
+    }
 
     #[test]
     fn alloc_and_free_round_trip() {
