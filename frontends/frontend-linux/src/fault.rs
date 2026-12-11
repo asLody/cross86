@@ -563,7 +563,11 @@ impl LinuxHostFaultThread {
         }
 
         let continuation = unsafe { &mut *continuation };
-        if resume_host {
+        // A handler may have created a thread or exposed shared memory.
+        // Such a return must resume through the current translation domain.
+        if resume_host
+            && guest.backend.private_memory == continuation.guest_context.backend.private_memory
+        {
             *guest = continuation.guest_context.clone();
         } else {
             guest.runtime.exit = ExitRecord::with_tag_rip(ExitTag::InstructionBudget, guest.rip);

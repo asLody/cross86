@@ -258,6 +258,61 @@ fn vector_memory_policy_respects_explicit_instruction_ordering() {
 }
 
 #[test]
+fn private_memory_has_a_distinct_translation_for_each_x87_mode() {
+    use aarch64_ir::MemoryOrder;
+    let backend = Aarch64Backend::new(
+        HostFeatures::REQUIRED | HostFeatures::RCPC,
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let bytes = [
+        0x48, 0x8b, 0x06, // mov rax, [rsi]
+        0x0f, 0x11, 0x07, // movups [rdi], xmm0
+        0xc3,
+    ];
+    let mut domains = Vec::new();
+    for fcw in [0x037f, 0x027f] {
+        for private in [true, false] {
+            let mut ctx = GuestContext::default();
+            ctx.fp_control = fcw;
+            ctx.backend.private_memory = private;
+            let context = backend.context(&ctx);
+            assert!(!domains.contains(&context));
+            domains.push(context);
+            for order in [None, Some(MemoryOrderOverride::Ordered)] {
+                let output = backend
+                    .compiler()
+                    .compile_in(
+                        CompileRequest::new(0x1000),
+                        &OrderedCode {
+                            code: Code {
+                                rip: 0x1000,
+                                bytes: &bytes,
+                            },
+                            queries: &AtomicUsize::new(0),
+                            order,
+                        },
+                        context,
+                    )
+                    .unwrap_or_else(|error| panic!("compile: {error}"));
+                let expected = if private && order.is_none() {
+                    MemoryOrder::Relaxed
+                } else {
+                    MemoryOrder::AcqRel
+                };
+                for rip in [0x1000, 0x1003] {
+                    let access = output
+                        .faults
+                        .iter()
+                        .find_map(|f| (f.guest_ip() == rip).then(|| f.memory()).flatten());
+                    assert_eq!(access.map(|(_, a)| a.order()), Some(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ordered_large_frame_offset_uses_one_sub_immediate() {
     for features in [
         HostFeatures::empty(),

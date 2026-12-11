@@ -85,14 +85,18 @@ impl Compiler for Aarch64Backend {
 
     fn context(&self, guest_context: &GuestContext) -> TranslationContext {
         let options = self.ctx.translation_options();
+        let mut flags = if guest_context.backend.private_memory {
+            crate::compile::PRIVATE_MEMORY_CONTEXT
+        } else {
+            0
+        };
         if options.x87_precision == crate::X87Precision::Extended
             && !options.semantics.precise_faults
             && (guest_context.guest.fp_control & 0x0f00) == 0x0200
         {
-            TranslationContext::new(crate::compile::X87_REDUCED_PRECISION_CONTEXT)
-        } else {
-            TranslationContext::BASELINE
+            flags |= crate::compile::X87_REDUCED_PRECISION_CONTEXT;
         }
+        TranslationContext::new(flags)
     }
 
     fn execution_fault(&self, error: &Self::Error) -> Option<ExecutionFault> {

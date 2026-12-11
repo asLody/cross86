@@ -1745,6 +1745,51 @@ fn shared_writable_mmap_alias_invalidates_existing_exec_mirror() {
 }
 
 #[test]
+fn first_shared_mapping_ends_private_execution_for_both_abis() {
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let process = LinuxProcess::new(mode);
+        let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+        let mut thread = process.new_thread();
+        let mut guest = GuestContext::default();
+        guest.backend.private_memory = true;
+        for (flags, private) in [
+            (MAP_PRIVATE, true),
+            (MAP_SHARED, false),
+            (MAP_PRIVATE, false),
+        ] {
+            let flags = flags | MAP_ANONYMOUS;
+            match mode {
+                GuestMode::X86_64 => {
+                    guest.gpr[Gpr::Rax.index()] = X64Sysno::mmap.nr();
+                    guest.gpr[Gpr::Rsi.index()] = process.host_page_size();
+                    guest.gpr[Gpr::Rdx.index()] = PROT_READ | PROT_WRITE;
+                    guest.gpr[Gpr::R10.index()] = flags;
+                    guest.gpr[Gpr::R8.index()] = u64::MAX;
+                }
+                GuestMode::X86 => {
+                    guest.gpr[Gpr::Rax.index()] = X86Sysno::mmap2.nr();
+                    guest.gpr[Gpr::Rcx.index()] = process.host_page_size();
+                    guest.gpr[Gpr::Rdx.index()] = PROT_READ | PROT_WRITE;
+                    guest.gpr[Gpr::Rsi.index()] = flags;
+                    guest.gpr[Gpr::Rdi.index()] = u32::MAX as u64;
+                }
+            }
+            assert_eq!(
+                dispatcher.dispatch(mode, &mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            assert!(
+                process
+                    .host_address_for_guest_range(guest.gpr[Gpr::Rax.index()], 4)
+                    .is_some()
+            );
+            assert_eq!(guest.backend.private_memory, private);
+            assert_eq!(process.has_shared_mappings(), !private);
+        }
+    }
+}
+
+#[test]
 fn anonymous_mmap_accepts_zero_extended_negative_fd() {
     let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));

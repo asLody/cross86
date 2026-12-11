@@ -491,6 +491,10 @@ impl GuestMemoryMap {
         Ok(())
     }
 
+    pub(crate) fn has_shared_mappings(&self) -> bool {
+        self.regions.values().any(|region| region.shared)
+    }
+
     #[must_use]
     pub fn regions(&self) -> Vec<MemoryRegionInfo> {
         self.regions.values().map(MemoryRegion::info).collect()

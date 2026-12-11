@@ -41,6 +41,7 @@ impl ConfigPreset {
 
     pub fn apply(self, options: &mut TranslationOptions) {
         options.sync_split_locks = self != Self::Performance;
+        options.adaptive_tso = matches!(self, Self::Default | Self::Performance);
         match self {
             Self::Default => {
                 options.tso_mode = TsoMode::AcqRel;
@@ -398,6 +399,7 @@ impl ProcessConfigPatch {
 pub struct TranslationOptionsPatch {
     pub tso_mode: Option<TsoMode>,
     pub use_hardware_tso: Option<bool>,
+    pub adaptive_tso: Option<bool>,
     pub vector_tso_mode: Option<VectorTsoMode>,
     pub x87_precision: Option<X87Precision>,
     pub strict_simd_alignment: Option<bool>,
@@ -412,6 +414,7 @@ impl TranslationOptionsPatch {
     pub fn is_empty(&self) -> bool {
         self.tso_mode.is_none()
             && self.use_hardware_tso.is_none()
+            && self.adaptive_tso.is_none()
             && self.vector_tso_mode.is_none()
             && self.x87_precision.is_none()
             && self.strict_simd_alignment.is_none()
@@ -422,6 +425,11 @@ impl TranslationOptionsPatch {
     }
 
     fn apply(&self, options: &mut TranslationOptions) {
+        // Explicit ordering overrides take priority over preset defaults.
+        if self.tso_mode.is_some() || self.vector_tso_mode.is_some() {
+            options.adaptive_tso = false;
+        }
+        assign(&mut options.adaptive_tso, self.adaptive_tso);
         assign(&mut options.tso_mode, self.tso_mode);
         assign(&mut options.use_hardware_tso, self.use_hardware_tso);
         assign(&mut options.vector_tso_mode, self.vector_tso_mode);
@@ -459,6 +467,9 @@ impl TranslationOptionsPatch {
                         TsoMode::from_name,
                         "Barriered, AcqRel, or Relaxed",
                     )?);
+                }
+                "adaptive_tso" => {
+                    patch.adaptive_tso = Some(expect_bool(path, key, value)?);
                 }
                 "use_hardware_tso" => {
                     patch.use_hardware_tso = Some(expect_bool(path, key, value)?);

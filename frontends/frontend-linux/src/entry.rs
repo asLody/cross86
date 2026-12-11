@@ -41,11 +41,19 @@ pub unsafe fn run_from_stack_with_argv(stack_base: *const usize, frontend_argv_l
     let program = prepared.into_shared();
     let runtime = program.shared_runtime().clone();
     let debugger = debugger.attach();
-    let (runner, guest_context, _) = match runtime.boot_main(&program) {
+    let (runner, mut guest_context, _) = match runtime.boot_main(&program) {
         Ok(main_thread) => main_thread,
         Err(_) => return EXIT_PREPARE_FAILURE,
     };
 
+    // Only the standalone loader owns the complete guest address space.
+    let options = runtime.runtime().backend().translation_options();
+    guest_context.backend.private_memory = options.adaptive_tso
+        && options.tso_mode == backend_aarch64::TsoMode::AcqRel
+        && !options.semantics.precise_faults
+        && debugger.is_none()
+        && !crate::snap::is_traced(runner.process(), hostcalls::getpid())
+        && !runner.process().has_shared_mappings();
     LinuxThreadExecutor::new(&runtime, runner, guest_context)
         .with_debugger(debugger)
         .run()

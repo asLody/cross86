@@ -47,3 +47,13 @@ pub(crate) fn configure_for_guest(guest_mode: GuestMode, options: &mut Translati
     *options = options.with_hardware_tso_enabled(enabled);
     enabled
 }
+
+/// Publish earlier private stores before a second observer can access them.
+/// Once shared, an address space never takes the private path again.
+#[inline]
+pub(crate) fn share_memory(guest: &mut runtime::context::GuestContext) {
+    if guest.backend.private_memory {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        guest.backend.private_memory = false;
+    }
+}

@@ -148,6 +148,10 @@ define_env_schema! {
         )?);
         Ok(())
     },
+    "CROSS86_ADAPTIVE_TSO" => |overrides, value| {
+        overrides.patch.translation.adaptive_tso = Some(parse_bool(value)?);
+        Ok(())
+    },
     "CROSS86_USE_HARDWARE_TSO" => |overrides, value| {
         overrides.patch.translation.use_hardware_tso = Some(parse_bool(value)?);
         Ok(())
@@ -285,6 +289,27 @@ fn parse_usize(value: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_memory_order_and_compatibility_presets_disable_adaptive_tso() {
+        let mut config = crate::ProcessConfig::default();
+        assert!(config.translation.adaptive_tso);
+        for (key, value) in [
+            ("CROSS86_TSO_MODE", "AcqRel"),
+            ("CROSS86_VECTOR_TSO_MODE", "MatchTso"),
+            ("CROSS86_PRESET", "compat"),
+            ("CROSS86_PRESET", "strict"),
+            ("CROSS86_ADAPTIVE_TSO", "0"),
+        ] {
+            ConfigPreset::Default.apply(&mut config.translation);
+            let overrides = parse_env_pairs([(key.as_bytes(), value.as_bytes())])
+                .unwrap_or_else(|err| panic!("parse {key}: {err:?}"));
+            overrides.patch.apply(&mut config);
+            assert!(!config.translation.adaptive_tso, "{key}={value}");
+        }
+        ConfigPreset::Performance.apply(&mut config.translation);
+        assert!(config.translation.adaptive_tso);
+    }
 
     #[test]
     fn performance_preset_can_restore_split_lock_exclusion_independently() {

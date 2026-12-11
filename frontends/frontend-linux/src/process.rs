@@ -962,6 +962,10 @@ impl LinuxProcess {
         }))
     }
 
+    pub(crate) fn has_shared_mappings(&self) -> bool {
+        self.inner.lock().memory.has_shared_mappings()
+    }
+
     #[must_use]
     pub fn regions(&self) -> Vec<MemoryRegionInfo> {
         self.inner.lock().memory.regions()

@@ -347,6 +347,9 @@ pub struct TranslationOptions {
     pub tso_mode: TsoMode,
     /// Prefer host hardware TSO when the frontend can enable it for this process.
     pub use_hardware_tso: bool,
+    /// Allow the Linux loader to start with private memory. The active
+    /// ordering is part of the translation context for each compiled unit.
+    pub adaptive_tso: bool,
     /// Vector memory ops need their own switch so experiments can decouple
     /// bulk SSE memory traffic from scalar memory ordering. The correctness
     /// default still follows x86 TSO: vector stores inside a critical section
@@ -380,6 +383,7 @@ impl TranslationOptions {
     {
         visit("tso_mode", self.tso_mode.reflect_name());
         visit("use_hardware_tso", bool_name(self.use_hardware_tso));
+        visit("adaptive_tso", bool_name(self.adaptive_tso));
         visit("vector_tso_mode", self.vector_tso_mode.reflect_name());
         visit("x87_precision", self.x87_precision.reflect_name());
         visit(
@@ -444,6 +448,7 @@ impl TranslationOptions {
         Self {
             tso_mode: TsoMode::AcqRel,
             use_hardware_tso: true,
+            adaptive_tso: true,
             vector_tso_mode: VectorTsoMode::MatchTso,
             x87_precision: X87Precision::Extended,
             tsc: TscClock::raw(),

@@ -895,12 +895,17 @@ impl LinuxSyscallDispatcher {
                     self.handle_socketcall32(args.ebx, args.ecx)
                 )
             }
-            X86Sysno::ipc => dispatch_x86_result!(
-                thread,
-                guest,
-                syscall,
-                self.handle_ipc32(args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp)
-            ),
+            X86Sysno::ipc => {
+                if args.ebx as u32 & 0xffff == X86_IPC_SHMAT {
+                    crate::host_tso::share_memory(guest);
+                }
+                dispatch_x86_result!(
+                    thread,
+                    guest,
+                    syscall,
+                    self.handle_ipc32(args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp)
+                )
+            }
             X86Sysno::lseek => dispatch_x86_result!(
                 thread,
                 guest,
@@ -1081,9 +1086,12 @@ impl LinuxSyscallDispatcher {
                 self.handle_fchmodat(args.ebx_i32(), args.ecx, args.edx)
             ),
             X86Sysno::mmap => {
-                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap32(args.ebx))
+                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap32(guest, args.ebx))
             }
             X86Sysno::mmap2 => {
+                if args.esi & MAP_SHARED != 0 {
+                    crate::host_tso::share_memory(guest);
+                }
                 dispatch_x86_result!(thread, guest, syscall, self.handle_mmap2(args))
             }
             X86Sysno::mremap => dispatch_x86_result!(
@@ -2486,8 +2494,11 @@ impl LinuxSyscallDispatcher {
         crate::tls32::write_user_desc(&self.process, desc_addr, desc)
     }
 
-    fn handle_mmap32(&self, args_addr: u64) -> Result<u64, i32> {
+    fn handle_mmap32(&self, guest: &mut GuestContext, args_addr: u64) -> Result<u64, i32> {
         let args = read_guest_pod::<GuestMmapArgs32>(&self.process, args_addr)?;
+        if u64::from(args.flags) & MAP_SHARED != 0 {
+            crate::host_tso::share_memory(guest);
+        }
         self.handle_mmap(
             u64::from(args.addr),
             u64::from(args.len),

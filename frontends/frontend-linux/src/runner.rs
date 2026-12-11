@@ -975,6 +975,11 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                             return Ok(LinuxRunState::ThreadExited(code));
                         }
                         LinuxSyscallOutcome::CloneRequested(request) => {
+                            // The parent and the new task must both start in
+                            // the shared domain before either can reenter JIT code.
+                            if request.shares_vm() {
+                                crate::host_tso::share_memory(guest_context);
+                            }
                             snap::resume_at_syscall_exit(
                                 &self.process,
                                 self.thread().identity().pid,
@@ -1348,6 +1353,42 @@ mod tests {
             .unwrap_or_else(|err| panic!("spawn: {err}"))
             .join()
             .unwrap_or_else(|err| std::panic::resume_unwind(err));
+    }
+
+    #[test]
+    fn clone_switches_both_tasks_before_sharing_the_vm() {
+        let process = LinuxProcess::new(GuestMode::X86_64);
+        let rip = process
+            .map_anonymous(
+                None,
+                process.host_page_size(),
+                MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map syscall: {err}"));
+        process
+            .write_memory(rip, &[0x0f, 0x05, 0xf4])
+            .unwrap_or_else(|err| panic!("write syscall: {err}"));
+        let runtime = test_runtime(process.clone());
+        let mut runner = test_runner(&runtime, process);
+        for (flags, private) in [(17, true), (0x4111, false), (0x10900, false)] {
+            let mut guest = GuestContext::default();
+            guest.backend.private_memory = true;
+            guest.rip = rip;
+            guest.gpr[Gpr::Rax.index()] = X64Sysno::clone.nr();
+            guest.gpr[Gpr::Rdi.index()] = flags;
+            let state = runner
+                .run_until_event(&mut guest)
+                .unwrap_or_else(|err| panic!("clone dispatch: {err:?}"));
+            let LinuxRunState::Clone { request, .. } = state else {
+                panic!("missing clone request: {state:?}");
+            };
+            let child = runner
+                .setup_clone_child(&guest, request)
+                .unwrap_or_else(|err| panic!("clone child: {err}"));
+            assert_eq!(guest.backend.private_memory, private);
+            assert_eq!(child.guest_context().backend.private_memory, private);
+        }
     }
 
     #[test]

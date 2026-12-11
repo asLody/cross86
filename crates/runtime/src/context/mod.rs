@@ -61,7 +61,10 @@ pub struct BackendState {
     /// OSXSAVE and makes XGETBV raise #UD.
     pub xcr0: u64,
     pub native_leaf_return_entry: u64,
-    _reserved: [u64; 2],
+    /// Only the initial guest task may run with private memory. Clear
+    /// before another task or a shared mapping can expose guest accesses.
+    pub private_memory: bool,
+    _reserved: [u8; 15],
     pub atomic_helper_arg2: u64,
     pub jit_return_cache_entry: u64,
     pub jit_return_lookup_entry: u64,
