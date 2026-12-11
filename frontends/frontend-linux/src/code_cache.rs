@@ -318,18 +318,24 @@ impl LinuxArchiveOwner {
         key: Digest,
         bases: &RelocationBases,
     ) -> Option<ImageArchiveEntryLayout> {
+        let mut relocated = self.relocated.lock();
         let entry = ImageArchive::open_served(self.mapping.bytes())
             .ok()?
             .find(key)?
             .layout()
             .ok()?;
-        let mut relocated = self.relocated.lock();
         let relocated = relocated.get_mut(entry.index())?;
         if !*relocated {
-            entry
-                .apply_relocations(unsafe { self.mapping.bytes_mut() }, bases)
-                .ok()?;
             let code = entry.code_range();
+            // The layout validates the range in this mapping. The lock grants
+            // exclusive access to this entry until its first publication.
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.mapping.address.as_ptr().add(code.start),
+                    code.len(),
+                )
+            };
+            entry.apply_code_relocations(bytes, bases).ok()?;
             crate::jit::sync_instruction_visibility(
                 self.mapping.address() + code.start,
                 code.len(),
@@ -438,10 +444,6 @@ impl ExecutableFileMap {
 
     fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.address.as_ptr(), self.len) }
-    }
-
-    unsafe fn bytes_mut(&self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.address.as_ptr(), self.len) }
     }
 
     fn make_executable(&self) -> Option<()> {

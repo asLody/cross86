@@ -685,6 +685,18 @@ impl ImageArchiveEntryLayout {
         let code = bytes
             .get_mut(self.code.clone())
             .ok_or(ImageArchiveError::InvalidEntry)?;
+        self.apply_code_relocations(code, bases)
+    }
+
+    /// Relocate a single entry when other entries in the archive are already in use.
+    pub fn apply_code_relocations(
+        &self,
+        code: &mut [u8],
+        bases: &RelocationBases,
+    ) -> Result<(), ImageArchiveError> {
+        if code.len() != self.code.len() {
+            return Err(ImageArchiveError::InvalidEntry);
+        }
         let (prefix, words, suffix) = unsafe { code.align_to_mut::<u32>() };
         if !prefix.is_empty() || !suffix.is_empty() || words.is_empty() {
             return Err(ImageArchiveError::InvalidEntry);
@@ -981,6 +993,21 @@ mod tests {
             "relocate expected",
         );
         assert_eq!(words, expected);
+
+        let bases = RelocationBases::new(0x0001_4000_0000, 0);
+        let mut mapped = bytes.clone();
+        let range = layout.code_range();
+        assert!(matches!(
+            layout.apply_code_relocations(&mut mapped[range.start..range.end - 4], &bases),
+            Err(ImageArchiveError::InvalidEntry)
+        ));
+        must(
+            layout.apply_code_relocations(&mut mapped[range.clone()], &bases),
+            "relocate one mapped entry",
+        );
+        assert_eq!(layout.code_words(&mapped), Some(expected.as_slice()));
+        assert_eq!(mapped[..range.start], bytes[..range.start]);
+        assert_eq!(mapped[range.end..], bytes[range.end..]);
     }
 
     #[test]
