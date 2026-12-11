@@ -285,13 +285,13 @@ impl LinuxHostAllocator {
     }
 
     #[cfg(not(test))]
-    fn thread_cache(&self) -> Option<&mut SizeClassCache> {
+    fn thread_cache(&self) -> Option<NonNull<SizeClassCache>> {
         let thread_pointer = host_thread_pointer();
         if thread_pointer & THREAD_CACHE_POINTER_TAG != 0 {
             let blocks = (thread_pointer & !THREAD_CACHE_POINTER_TAG) as *mut SizeClassCache;
             let caches = self.thread_caches.as_ptr_range();
             if blocks.addr() >= caches.start.addr() && blocks.addr() < caches.end.addr() {
-                return Some(unsafe { &mut *blocks });
+                return NonNull::new(blocks);
             }
         }
 
@@ -316,14 +316,14 @@ impl LinuxHostAllocator {
             {
                 let blocks = cache.blocks.get();
                 set_host_thread_pointer(blocks.addr() | THREAD_CACHE_POINTER_TAG);
-                return Some(unsafe { &mut *blocks });
+                return NonNull::new(blocks);
             }
         }
         None
     }
 
     #[cfg(test)]
-    const fn thread_cache(&self) -> Option<&mut SizeClassCache> {
+    const fn thread_cache(&self) -> Option<NonNull<SizeClassCache>> {
         // Hosted tests share TPIDR_EL0 with the Rust/libc TLS runtime.
         None
     }
@@ -332,7 +332,10 @@ impl LinuxHostAllocator {
         let Some(class) = SizeClassCache::class_of(layout) else {
             return self.lock().allocate(layout);
         };
-        if let Some(block) = self.thread_cache().and_then(|cache| cache.pop(class)) {
+        // Only the owner accesses this cache, and pop cannot reenter the allocator.
+        if let Some(mut cache) = self.thread_cache()
+            && let Some(block) = unsafe { cache.as_mut() }.pop(class)
+        {
             return block.as_ptr();
         }
         self.lock().allocate(SizeClassCache::layout_of(class))
@@ -343,9 +346,9 @@ impl LinuxHostAllocator {
             self.lock().release(block, layout);
             return;
         };
-        if self
-            .thread_cache()
-            .is_some_and(|cache| cache.push(class, block, SizeClassCache::thread_depth(class)))
+        // End the owner's exclusive access before taking the shared heap lock.
+        if let Some(mut cache) = self.thread_cache()
+            && unsafe { cache.as_mut() }.push(class, block, SizeClassCache::thread_depth(class))
         {
             return;
         }

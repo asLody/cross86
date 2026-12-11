@@ -548,12 +548,13 @@ impl DebugInterruptReader {
             return Err(errno);
         }
 
-        let control = Box::into_raw(Box::new(DebugInterruptControl {
+        let control = Box::new(DebugInterruptControl {
             fd,
             state: AtomicU32::new(DEBUG_READER_PARKED),
             tid: AtomicU64::new(0),
             process,
-        }));
+        });
+        let control = NonNull::from(Box::leak(control));
         let stack_top = (stack_base as usize + stack_len) as *mut c_void;
         let spawn_result = unsafe {
             hostcalls::spawn_host_thread(
@@ -562,19 +563,19 @@ impl DebugInterruptReader {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 debug_interrupt_reader_entry,
-                control.cast::<c_void>(),
+                control.as_ptr().cast::<c_void>(),
             )
         };
         if let Err(errno) = spawn_result {
             unsafe {
-                drop(Box::from_raw(control));
+                drop(Box::from_raw(control.as_ptr()));
             }
             let _ = hostcalls::munmap(stack_base, stack_len);
             return Err(errno);
         }
 
         Ok(Self {
-            control: NonNull::new(control).expect("debug interrupt control is non-null"),
+            control,
             stack_base,
             stack_len,
         })
