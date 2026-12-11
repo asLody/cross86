@@ -561,6 +561,7 @@ pub struct CompileConfig {
     dynamic_unaligned_tso_patches: bool,
     eager_tso_fallbacks: bool,
     precise_fault_flags: bool,
+    simd_denormal_exceptions: bool,
     guest_address_slots: bool,
 }
 
@@ -746,6 +747,7 @@ impl CompileConfig {
                 dynamic_unaligned_tso_patches: true,
                 eager_tso_fallbacks: false,
                 precise_fault_flags: true,
+                simd_denormal_exceptions: false,
                 guest_address_slots: false,
             })
         }
@@ -812,6 +814,16 @@ impl CompileConfig {
     pub const fn with_eager_tso_fallbacks(mut self, enabled: bool) -> Self {
         self.eager_tso_fallbacks = enabled;
         self
+    }
+
+    #[must_use]
+    pub const fn with_simd_denormal_exceptions(mut self, enabled: bool) -> Self {
+        self.simd_denormal_exceptions = enabled;
+        self
+    }
+
+    fn software_denormal_checks(&self) -> bool {
+        self.simd_denormal_exceptions && !self.features.contains(Aarch64Features::AFP)
     }
 
     #[must_use]
@@ -1241,7 +1253,12 @@ pub fn compile_with<B: StateBindings>(
 ) -> Result<CompiledCode, CompileError> {
     let config = config.bind_state(bindings, true)?;
     let started = read_counter(config.timer);
-    let layout = Layout::new(superblock, config.call_clobbers(), config.features, pool)?;
+    let layout = Layout::new(
+        superblock,
+        config.call_clobbers(),
+        config.software_denormal_checks(),
+        pool,
+    )?;
     let scheduled_at = read_counter(config.timer);
     let mut allocation = Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
     let allocated_at = read_counter(config.timer);

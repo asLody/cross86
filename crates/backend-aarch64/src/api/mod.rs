@@ -308,6 +308,17 @@ mod tests {
             different_options.translation_profile
         );
 
+        let software_checks = TranslationOptions {
+            simd_denormal_exceptions: true,
+            ..TranslationOptions::default()
+        };
+        let checked = backend(HostFeatures::REQUIRED, software_checks).cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(namespace.translation_profile, checked.translation_profile);
+
         let constrained = baseline.cache_namespace_for_build(
             "build-a",
             runtime::frontend::GuestMode::X86_64,

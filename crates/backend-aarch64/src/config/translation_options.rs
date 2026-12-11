@@ -361,6 +361,8 @@ pub struct TranslationOptions {
     /// operands are actually aligned, avoiding a branch-heavy check in hot
     /// memcpy/memset loops.
     pub strict_simd_alignment: bool,
+    /// Check SIMD operands in software for MXCSR.DE on hosts without AFP.
+    pub simd_denormal_exceptions: bool,
     pub guest_abi: GuestAbiOptions,
     pub runtime_capabilities: RuntimeCapabilities,
     pub experimental_codegen: ExperimentalCodegenOptions,
@@ -380,6 +382,10 @@ impl TranslationOptions {
         visit(
             "strict_simd_alignment",
             bool_name(self.strict_simd_alignment),
+        );
+        visit(
+            "simd_denormal_exceptions",
+            bool_name(self.simd_denormal_exceptions),
         );
         visit("precise_faults", bool_name(self.semantics.precise_faults));
         visit(
@@ -414,7 +420,8 @@ impl TranslationOptions {
         bytes[19..27].copy_from_slice(&self.tsc.guest_to_counter.multiplier.to_le_bytes());
         bytes[27] = self.tsc.guest_to_counter.shift;
         bytes[28..32].copy_from_slice(&self.tsc.aux.to_le_bytes());
-        bytes[32] = u8::from(self.strict_simd_alignment);
+        bytes[32] =
+            u8::from(self.strict_simd_alignment) | (u8::from(self.simd_denormal_exceptions) << 1);
         bytes[33] = self.guest_abi.software_interrupt as u8;
         bytes[34] = self.guest_abi.string_faults as u8;
         bytes[35] = u8::from(self.runtime_capabilities.callret_guard_pages)
@@ -437,6 +444,7 @@ impl TranslationOptions {
             x87_precision: X87Precision::Extended,
             tsc: TscClock::raw(),
             strict_simd_alignment: false,
+            simd_denormal_exceptions: false,
             guest_abi: GuestAbiOptions::default(),
             runtime_capabilities: RuntimeCapabilities::default(),
             experimental_codegen: ExperimentalCodegenOptions::default(),

@@ -2293,7 +2293,10 @@ fn packed_fma_chain_fits_with_software_denormal_checks() {
             block_limit: 1,
         }),
         HostFeatures::AVX | HostFeatures::FMA3,
-        TranslationOptions::default(),
+        TranslationOptions {
+            simd_denormal_exceptions: true,
+            ..TranslationOptions::default()
+        },
     );
     assert_eq!(output.instruction_count, 96);
 }

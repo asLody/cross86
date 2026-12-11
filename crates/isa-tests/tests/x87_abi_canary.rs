@@ -294,7 +294,11 @@ fn denormal_status_respects_daz_and_active_lanes_with_or_without_afp() {
             let mut ctx = GuestContext::default();
             ctx.mxcsr = initial;
             ctx.xmm[0][lane * 4] = 1;
-            run_with_options(code, &mut ctx, TranslationOptions::default(), host);
+            let options = TranslationOptions {
+                simd_denormal_exceptions: true,
+                ..TranslationOptions::default()
+            };
+            run_with_options(code, &mut ctx, options, host);
             assert_eq!(ctx.mxcsr, expected, "host={host:?} lane={lane}");
         }
     }

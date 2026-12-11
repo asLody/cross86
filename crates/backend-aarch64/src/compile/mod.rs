@@ -500,6 +500,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 && !options.semantics.precise_faults,
         )
         .with_precise_fault_flags(options.semantics.precise_faults)
+        .with_simd_denormal_exceptions(options.simd_denormal_exceptions)
         .with_dynamic_unaligned_tso_patches(
             options.runtime_capabilities.dynamic_unaligned_tso_patches,
         )

@@ -1448,7 +1448,7 @@ impl LowerCtx<'_, '_, '_> {
         operands: &[VectorRegister],
         lanes: u8,
     ) -> Result<(), CompileError> {
-        if self.emitter.config.features.contains(Aarch64Features::AFP) {
+        if !self.emitter.config.software_denormal_checks() {
             return Ok(());
         }
         let mut gprs = self.scratch;

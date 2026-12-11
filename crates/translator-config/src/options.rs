@@ -47,6 +47,7 @@ impl ConfigPreset {
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = false;
+                options.simd_denormal_exceptions = false;
                 options.semantics = SemanticPolicy::performance();
                 options.experimental_codegen.cross_instruction_memory_fusion = false;
             }
@@ -56,6 +57,7 @@ impl ConfigPreset {
                 options.vector_tso_mode = VectorTsoMode::Relaxed;
                 options.x87_precision = X87Precision::Double;
                 options.strict_simd_alignment = false;
+                options.simd_denormal_exceptions = false;
                 options.semantics = SemanticPolicy::performance();
                 options.experimental_codegen.cross_instruction_memory_fusion = false;
             }
@@ -65,6 +67,7 @@ impl ConfigPreset {
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = false;
+                options.simd_denormal_exceptions = true;
                 options.semantics = SemanticPolicy {
                     precise_faults: false,
                     reproduce_imul_parity: true,
@@ -78,6 +81,7 @@ impl ConfigPreset {
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = true;
+                options.simd_denormal_exceptions = true;
                 options.semantics = SemanticPolicy::precise();
                 options.experimental_codegen.cross_instruction_memory_fusion = false;
             }
@@ -396,6 +400,7 @@ pub struct TranslationOptionsPatch {
     pub vector_tso_mode: Option<VectorTsoMode>,
     pub x87_precision: Option<X87Precision>,
     pub strict_simd_alignment: Option<bool>,
+    pub simd_denormal_exceptions: Option<bool>,
     pub semantics: SemanticPolicyPatch,
     pub experimental: ExperimentalCodegenPatch,
 }
@@ -408,6 +413,7 @@ impl TranslationOptionsPatch {
             && self.vector_tso_mode.is_none()
             && self.x87_precision.is_none()
             && self.strict_simd_alignment.is_none()
+            && self.simd_denormal_exceptions.is_none()
             && self.semantics.is_empty()
             && self.experimental.is_empty()
     }
@@ -420,6 +426,10 @@ impl TranslationOptionsPatch {
         assign(
             &mut options.strict_simd_alignment,
             self.strict_simd_alignment,
+        );
+        assign(
+            &mut options.simd_denormal_exceptions,
+            self.simd_denormal_exceptions,
         );
         self.semantics.apply(options);
         self.experimental.apply(options);
@@ -466,6 +476,9 @@ impl TranslationOptionsPatch {
                         X87Precision::from_name,
                         "Extended or Double",
                     )?);
+                }
+                "simd_denormal_exceptions" => {
+                    patch.simd_denormal_exceptions = Some(expect_bool(path, key, value)?);
                 }
                 "strict_simd_alignment" => {
                     patch.strict_simd_alignment = Some(expect_bool(path, key, value)?);

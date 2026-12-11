@@ -107,6 +107,10 @@ define_env_schema! {
         overrides.patch.guest_features = Some(CpuidFeatureOverrides::parse(value.as_bytes())?);
         Ok(())
     },
+    "CROSS86_SIMD_DENORMAL_EXCEPTIONS" => |overrides, value| {
+        overrides.patch.translation.simd_denormal_exceptions = Some(parse_bool(value)?);
+        Ok(())
+    },
     "CROSS86_STRICT_SIMD_ALIGNMENT" => |overrides, value| {
         overrides.patch.translation.strict_simd_alignment = Some(parse_bool(value)?);
         Ok(())
@@ -286,6 +290,10 @@ mod tests {
             (b"CROSS86_X87_EXCEPTIONS".as_slice(), b"status".as_slice()),
             (b"CROSS86_TELEMETRY".as_slice(), b"0".as_slice()),
             (
+                b"CROSS86_SIMD_DENORMAL_EXCEPTIONS".as_slice(),
+                b"1".as_slice(),
+            ),
+            (
                 b"CROSS86_GUEST_FEATURES".as_slice(),
                 b"-AVX,-FMA3".as_slice(),
             ),
@@ -303,6 +311,10 @@ mod tests {
             Some(X87ExceptionMode::StatusOnly)
         );
         assert_eq!(parsed.patch.diagnostics.telemetry, Some(false));
+        assert_eq!(
+            parsed.patch.translation.simd_denormal_exceptions,
+            Some(true)
+        );
         assert_eq!(
             parsed.patch.guest_features,
             CpuidFeatureOverrides::parse(b"-AVX,-FMA3").ok()

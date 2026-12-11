@@ -11,7 +11,7 @@ use super::selection::{
     MachineInput, is_tombstone, representative, value_representatives, visit_machine_inputs,
     visit_terminator_inputs,
 };
-use super::{Aarch64Features, CallClobbers, CompileError};
+use super::{CallClobbers, CompileError};
 
 /// Emission order and compact instruction ranges for one superblock.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,7 +47,7 @@ impl Layout {
     pub(super) fn new(
         superblock: &SuperBlock,
         call_clobbers: CallClobbers,
-        features: Aarch64Features,
+        software_denormal_checks: bool,
         pool: &BufferPool,
     ) -> Result<Self, CompileError> {
         let block_count = superblock.blocks().count();
@@ -88,7 +88,7 @@ impl Layout {
             if is_tombstone(opcode) {
                 continue;
             }
-            if !features.contains(Aarch64Features::AFP)
+            if software_denormal_checks
                 && opcode.properties().contains(OpProperties::FLOATING_POINT)
             {
                 // Under register pressure a denormal check can expand to
@@ -518,7 +518,7 @@ mod tests {
         let layout = Layout::new(
             &superblock,
             CallClobbers::NONE,
-            Aarch64Features::BASELINE,
+            false,
             &BufferPool::default(),
         )
         .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
@@ -577,7 +577,7 @@ mod tests {
         let layout = Layout::new(
             &superblock,
             CallClobbers::NONE,
-            Aarch64Features::BASELINE,
+            false,
             &BufferPool::default(),
         )
         .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
@@ -624,7 +624,7 @@ mod tests {
         let layout = Layout::new(
             &superblock,
             CallClobbers::NONE,
-            Aarch64Features::BASELINE,
+            false,
             &BufferPool::default(),
         )
         .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
@@ -697,7 +697,7 @@ mod tests {
         let layout = Layout::new(
             &superblock,
             CallClobbers::NONE,
-            Aarch64Features::BASELINE,
+            false,
             &BufferPool::default(),
         )
         .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
