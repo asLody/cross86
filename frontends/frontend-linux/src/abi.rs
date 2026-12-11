@@ -492,9 +492,17 @@ pub struct GuestX64YmmHiState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GuestX64XStateMagic2 {
-    pub pad: u32,
-    pub magic: u32,
+pub struct GuestX86Fsave {
+    pub control: u32,
+    pub status: u32,
+    pub tag: u32,
+    pub ip: u32,
+    pub cs: u32,
+    pub data: u32,
+    pub ds: u32,
+    pub st: [[u8; 10]; 8],
+    pub saved_status: u16,
+    pub magic: u16,
 }
 
 #[repr(C)]
@@ -503,7 +511,6 @@ pub struct GuestX64XState {
     pub fpstate: GuestX64LibcFpState,
     pub xstate_hdr: GuestX64XStateHeader,
     pub ymmh: GuestX64YmmHiState,
-    pub magic2: GuestX64XStateMagic2,
 }
 
 #[repr(C)]
@@ -1039,7 +1046,8 @@ const _: () = assert!(size_of::<GuestX64FpXSwBytes>() == 48);
 const _: () = assert!(size_of::<GuestX64LibcFpState>() == 512);
 const _: () = assert!(size_of::<GuestX64XStateHeader>() == 64);
 const _: () = assert!(size_of::<GuestX64YmmHiState>() == 256);
-const _: () = assert!(size_of::<GuestX64XState>() == 840);
+const _: () = assert!(size_of::<GuestX64XState>() == 832);
+const _: () = assert!(size_of::<GuestX86Fsave>() == 112);
 const _: () = assert!(size_of::<GuestSigInfo>() == 128);
 const _: () = assert!(size_of::<GuestRlimit64>() == 16);
 const _: () = assert!(size_of::<GuestTimespec>() == 16);

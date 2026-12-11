@@ -23,13 +23,16 @@ use crate::abi::{
     GUEST_X86_REG_ERR, GUEST_X86_REG_ES, GUEST_X86_REG_ESI, GUEST_X86_REG_ESP, GUEST_X86_REG_FS,
     GUEST_X86_REG_GS, GUEST_X86_REG_SS, GUEST_X86_REG_TRAPNO, GUEST_X86_REG_UESP, GuestSigInfo,
     GuestX64LibcFpState, GuestX64SigSet, GuestX64Stack, GuestX64UContext, GuestX64XState,
-    GuestX86SigInfo, GuestX86SigSet, GuestX86Stack, GuestX86UContext, UC_FP_XSTATE,
+    GuestX86Fsave, GuestX86SigInfo, GuestX86SigSet, GuestX86Stack, GuestX86UContext, UC_FP_XSTATE,
     UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS,
 };
 use crate::guest_exception;
 use crate::{LinuxProcess, LinuxThread, MemoryOpError, host_abi as libc};
 
 const GUEST_SIG_IGN: u64 = 1;
+const XSTATE_BYTES: u64 = size_of::<GuestX64XState>() as u64;
+const XSTATE_WITH_MAGIC: u64 = XSTATE_BYTES + size_of::<u32>() as u64;
+const FSAVE_BYTES: u64 = size_of::<GuestX86Fsave>() as u64;
 const SIGNAL_REDZONE_BYTES: u64 = 128;
 const SIGNAL_PRIVATE_RECORD_MAGIC: u64 = 0x6372_6f73_7338_3673;
 const X64_PRIVATE_RECORD_SLOT: usize = 0;
@@ -123,7 +126,7 @@ impl X64SignalFrameLayout {
     fn new(handler_rsp: u64) -> Self {
         let stack_top = align_down(handler_rsp.saturating_sub(SIGNAL_REDZONE_BYTES), 16);
         let fpstate_addr = align_down(
-            stack_top.saturating_sub(size_of::<GuestX64XState>() as u64),
+            stack_top.saturating_sub(XSTATE_WITH_MAGIC),
             GUEST_X64_XSTATE_ALIGN,
         );
         let siginfo_addr = align_down(
@@ -224,7 +227,12 @@ pub(crate) fn restore_from_rt_sigreturn(
     let mut restored = GuestContext::default();
     restored.guest = record.saved_guest_state.clone();
     apply_ucontext(&mut restored, &ucontext);
-    apply_fpstate(process, &mut restored, ucontext.uc_mcontext.fpregs)?;
+    apply_fpstate(
+        process,
+        &mut restored,
+        ucontext.uc_mcontext.fpregs,
+        GuestMode::X86_64,
+    )?;
     let mut saved_view = GuestContext::default();
     saved_view.guest = record.saved_guest_state;
     let signal_mask = ucontext.uc_sigmask.val[0];
@@ -266,6 +274,7 @@ pub(crate) fn restore_from_sigreturn32(
         process,
         &mut restored,
         u64::from(ucontext.uc_mcontext.fpregs),
+        GuestMode::X86,
     )?;
     let mut saved_view = GuestContext::default();
     saved_view.guest = frame.saved_guest_state;
@@ -369,7 +378,7 @@ fn build_ucontext32_from_state(
     fpstate_addr: u64,
 ) -> GuestX86UContext {
     let mut ucontext = GuestX86UContext {
-        uc_flags: 0,
+        uc_flags: UC_FP_XSTATE as u32,
         uc_link: 0,
         uc_stack: current_guest_signal_stack32(thread, guest.gpr[Gpr::Rsp.index()]),
         uc_mcontext: Default::default(),
@@ -444,7 +453,7 @@ fn apply_ucontext32(guest: &mut GuestContext, ucontext: &GuestX86UContext) {
     guest.ss = gregs[GUEST_X86_REG_SS] as u16;
 }
 
-fn build_xstate(guest: &mut GuestContext) -> GuestX64XState {
+fn build_xstate(guest: &mut GuestContext, mode: GuestMode) -> GuestX64XState {
     let mut xstate = GuestX64XState::default();
     xstate.fpstate.fcw = guest.fp_control;
     xstate.fpstate.fsw = (guest.fp_status & 0xC7FF) | ((u16::from(guest.x87_top) & 7) << 11);
@@ -456,52 +465,107 @@ fn build_xstate(guest: &mut GuestContext) -> GuestX64XState {
             (&mut xstate.fpstate as *mut GuestX64LibcFpState) as u64,
         );
     }
-    xstate.fpstate.xmm = guest.xmm;
+    let count = if mode == GuestMode::X86 { 8 } else { 16 };
+    xstate.fpstate.xmm[..count].copy_from_slice(&guest.xmm[..count]);
     xstate.fpstate.sw_reserved.magic1 = FP_XSTATE_MAGIC1;
-    xstate.fpstate.sw_reserved.extended_size = size_of::<GuestX64XState>() as u32;
+    xstate.fpstate.sw_reserved.extended_size = (XSTATE_WITH_MAGIC
+        + if mode == GuestMode::X86 {
+            FSAVE_BYTES
+        } else {
+            0
+        }) as u32;
     xstate.fpstate.sw_reserved.xfeatures = GUEST_X64_XFEATURE_MASK;
     xstate.fpstate.sw_reserved.xstate_size = size_of::<GuestX64XState>() as u32;
     xstate.xstate_hdr.xfeatures = GUEST_X64_XFEATURE_MASK;
-    xstate.ymmh.ymmh_space = guest.ymm_hi_values();
-    xstate.magic2.magic = FP_XSTATE_MAGIC2;
+    xstate.ymmh.ymmh_space[..count].copy_from_slice(&guest.ymm_hi_values()[..count]);
     xstate
+}
+
+fn build_fsave(guest: &GuestContext, fp: &GuestX64LibcFpState) -> GuestX86Fsave {
+    let mut legacy = GuestX86Fsave {
+        control: 0xffff_0000 | u32::from(fp.fcw),
+        status: 0xffff_0000 | u32::from(fp.fsw),
+        tag: 0xffff_0000 | u32::from(runtime::helpers::x87_full_tag_word(guest)),
+        ip: fp.fip as u32,
+        cs: u32::from(guest.cs) | (u32::from(fp.fop) << 16),
+        data: fp.fdp as u32,
+        ds: u32::from(guest.ds),
+        saved_status: fp.fsw,
+        ..Default::default()
+    };
+    for (dst, src) in legacy.st.iter_mut().zip(&fp.st) {
+        dst.copy_from_slice(&src[..10]);
+    }
+    legacy
+}
+
+fn write_xstate(
+    process: &LinuxProcess,
+    addr: u64,
+    state: &GuestX64XState,
+) -> Result<(), SignalFrameError> {
+    write_guest_value(process, addr, state)?;
+    write_guest_value(process, addr + XSTATE_BYTES, &FP_XSTATE_MAGIC2)
 }
 
 fn apply_fpstate(
     process: &LinuxProcess,
     guest: &mut GuestContext,
     fpstate_addr: u64,
+    mode: GuestMode,
 ) -> Result<(), SignalFrameError> {
     if fpstate_addr == 0 {
         return Ok(());
     }
-
-    let fpstate: GuestX64LibcFpState = read_guest_value(process, fpstate_addr)?;
+    let compat = mode == GuestMode::X86;
+    let addr = fpstate_addr
+        .checked_add(if compat { FSAVE_BYTES } else { 0 })
+        .ok_or(SignalFrameError::InvalidFrame)?;
+    let mut fpstate: GuestX64LibcFpState = read_guest_value(process, addr)?;
     if (fpstate.mxcsr & !0x0000_FFFF) != 0 {
         return Err(SignalFrameError::InvalidFrame);
+    }
+    // Linux i386 restores x87 from the leading FSAVE image, and SSE/AVX
+    // from the following aligned extended state.
+    if compat {
+        let legacy: GuestX86Fsave = read_guest_value(process, fpstate_addr)?;
+        fpstate.fcw = legacy.control as u16;
+        fpstate.fsw = legacy.status as u16;
+        fpstate.ftw = 0;
+        for (i, (dst, src)) in fpstate.st.iter_mut().zip(&legacy.st).enumerate() {
+            if (legacy.tag >> (2 * i)) & 3 != 3 {
+                fpstate.ftw |= 1 << i;
+            }
+            dst[..10].copy_from_slice(src);
+        }
     }
     guest.fp_control = fpstate.fcw;
     guest.fp_status = fpstate.fsw;
     unsafe {
-        runtime::helpers::cross86_x87_fxrstor_legacy(
-            guest as *mut GuestContext,
-            (&fpstate as *const GuestX64LibcFpState) as u64,
-        );
+        runtime::helpers::cross86_x87_fxrstor_legacy(guest, (&raw const fpstate) as u64);
     }
     guest.set_mxcsr(fpstate.mxcsr);
-    guest.xmm = fpstate.xmm;
-    if fpstate.sw_reserved.magic1 == FP_XSTATE_MAGIC1
-        && (fpstate.sw_reserved.xfeatures & GUEST_X64_XFEATURE_YMM) != 0
+    let count = if compat { 8 } else { 16 };
+    guest.xmm[..count].copy_from_slice(&fpstate.xmm[..count]);
+    let mut upper = guest.ymm_hi_values();
+    upper[..count].fill([0; 16]);
+    let sw = fpstate.sw_reserved;
+    if sw.magic1 == FP_XSTATE_MAGIC1
+        && sw.xfeatures & GUEST_X64_XFEATURE_YMM != 0
+        && u64::from(sw.xstate_size) == XSTATE_BYTES
+        && u64::from(sw.extended_size) >= XSTATE_WITH_MAGIC
+        && read_guest_value::<u32>(
+            process,
+            addr.checked_add(XSTATE_BYTES)
+                .ok_or(SignalFrameError::InvalidFrame)?,
+        )? == FP_XSTATE_MAGIC2
     {
-        let xstate: GuestX64XState = read_guest_value(process, fpstate_addr)?;
-        if (xstate.xstate_hdr.xfeatures & GUEST_X64_XFEATURE_YMM) != 0 {
-            guest.set_ymm_hi_values(xstate.ymmh.ymmh_space);
-        } else {
-            guest.set_ymm_hi_values([[0; 16]; 16]);
+        let xstate: GuestX64XState = read_guest_value(process, addr)?;
+        if xstate.xstate_hdr.xfeatures & GUEST_X64_XFEATURE_YMM != 0 {
+            upper[..count].copy_from_slice(&xstate.ymmh.ymmh_space[..count]);
         }
-    } else {
-        guest.set_ymm_hi_values([[0; 16]; 16]);
     }
+    guest.set_ymm_hi_values(upper);
     Ok(())
 }
 
@@ -510,7 +574,12 @@ fn same_host_state(current: &GuestContext, saved: &GuestContext) -> bool {
         && current.x87_tag_abridged == saved.x87_tag_abridged
         && (0..8).all(|slot| {
             ((saved.x87_tag_abridged >> slot) & 1) == 0
-                || current.x87_stack[slot] == saved.x87_stack[slot]
+                || (current.x87_stack[slot] == saved.x87_stack[slot]
+                    && (current.x87_precise_valid ^ saved.x87_precise_valid) & (1 << slot) == 0
+                    && (saved.x87_precise_valid & (1 << slot) == 0
+                        || (current.x87_precise_signif[slot] == saved.x87_precise_signif[slot]
+                            && current.x87_precise_signexp[slot]
+                                == saved.x87_precise_signexp[slot])))
         });
     current.gpr == saved.gpr
         && current.rip == saved.rip
@@ -643,7 +712,7 @@ fn enter_guest_signal_handler(
     let saved_altstack_active = thread.guest_signal_stack_in_use(saved_rsp);
     let (handler_rsp, activated_altstack) =
         signal_handler_stack_pointer(thread, &interrupted, action.flags);
-    let xstate = build_xstate(&mut interrupted);
+    let xstate = build_xstate(&mut interrupted, frame_mode);
 
     let (return_addr, siginfo_addr, ucontext_addr, saved_frame) = match frame_mode {
         GuestMode::X86_64 => {
@@ -669,7 +738,7 @@ fn enter_guest_signal_handler(
                 write_guest_value(process, layout.return_addr, &action.restorer)?;
                 write_guest_value(process, layout.ucontext_addr, &ucontext)?;
                 write_guest_value(process, layout.siginfo_addr, &siginfo)?;
-                write_guest_value(process, layout.fpstate_addr, &xstate)?;
+                write_xstate(process, layout.fpstate_addr, &xstate)?;
                 Ok(())
             })();
             if let Err(err) = write_result {
@@ -686,10 +755,11 @@ fn enter_guest_signal_handler(
         }
         GuestMode::X86 => {
             let stack_cursor = align_down(handler_rsp.saturating_sub(SIGNAL_REDZONE_BYTES), 16);
-            let fpstate_addr = align_down(
-                stack_cursor.saturating_sub(size_of::<GuestX64XState>() as u64),
+            let fx_addr = align_down(
+                stack_cursor.saturating_sub(XSTATE_WITH_MAGIC),
                 GUEST_X64_XSTATE_ALIGN,
             );
+            let fpstate_addr = fx_addr.saturating_sub(FSAVE_BYTES);
             let siginfo_addr = align_down(
                 fpstate_addr.saturating_sub(size_of::<GuestX86SigInfo>() as u64),
                 16,
@@ -732,7 +802,12 @@ fn enter_guest_signal_handler(
                 write_guest_value(process, frame_addr, &token)?;
                 write_guest_value(process, ucontext_addr, &ucontext)?;
                 write_guest_value(process, siginfo_addr, &GuestX86SigInfo::from(siginfo))?;
-                write_guest_value(process, fpstate_addr, &xstate)?;
+                write_guest_value(
+                    process,
+                    fpstate_addr,
+                    &build_fsave(&interrupted, &xstate.fpstate),
+                )?;
+                write_xstate(process, fx_addr, &xstate)?;
                 Ok(())
             })();
             if let Err(err) = write_result {
@@ -846,6 +921,64 @@ mod tests {
     }
 
     #[test]
+    fn host_resume_detects_changes_below_double_precision() {
+        let mut saved = GuestContext::default();
+        saved.x87_tag_abridged = 1;
+        saved.x87_precise_valid = 1;
+        saved.x87_stack[0] = 1.0f64.to_bits();
+        saved.x87_precise_signif[0] = 1 << 63;
+        saved.x87_precise_signexp[0] = 0x3fff;
+        let mut restored = saved.clone();
+        restored.x87_precise_signif[0] |= 1;
+        assert!(!same_host_state(&restored, &saved));
+        restored.x87_precise_signif[0] &= !1;
+        restored.x87_precise_signif[1] = 1;
+        assert!(same_host_state(&restored, &saved));
+    }
+
+    #[test]
+    fn compat_fpstate_uses_fsave_for_x87_and_fxsave_for_xmm() {
+        let process = LinuxProcess::new(GuestMode::X86);
+        let base = process
+            .map_anonymous(
+                None,
+                process.host_page_size(),
+                crate::MappingPerms::READ | crate::MappingPerms::WRITE,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map frame: {err}"))
+            + 16;
+        let mut guest = GuestContext::default();
+        guest.x87_top = 7;
+        guest.x87_tag_abridged = 0x80;
+        guest.x87_stack[7] = 1.0f64.to_bits();
+        guest.xmm[0][0] = 1;
+        guest.xmm[7][0] = 7;
+        let state = build_xstate(&mut guest, GuestMode::X86);
+        let mut legacy = build_fsave(&guest, &state.fpstate);
+        legacy.st[0][0] = 1;
+        write_guest_value(&process, base, &legacy).unwrap_or_else(|e| panic!("{e}"));
+        write_xstate(&process, base + 112, &state).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            read_guest_value::<u32>(&process, base + 576).ok(),
+            Some(FP_XSTATE_MAGIC1)
+        );
+        assert_eq!(
+            read_guest_value::<u32>(&process, base + 580).ok(),
+            Some(948)
+        );
+        assert_eq!(
+            read_guest_value::<u32>(&process, base + 944).ok(),
+            Some(FP_XSTATE_MAGIC2)
+        );
+        write_guest_value(&process, base + 272, &42u32).unwrap_or_else(|e| panic!("{e}"));
+        apply_fpstate(&process, &mut guest, base, GuestMode::X86).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(guest.xmm[0][0], 42);
+        assert_eq!(guest.xmm[7][0], 7);
+        assert_eq!(guest.x87_precise_signif[7], (1 << 63) | 1);
+    }
+
+    #[test]
     fn x64_frame_identifies_its_private_cookie() {
         let mut thread = LinuxThread::default();
         let guest = GuestContext::default();
@@ -894,7 +1027,9 @@ mod tests {
         guest.fp_status = (6_u16 << 11) | 0x0001;
         guest.set_mxcsr(0x3F80);
 
-        let xstate = build_xstate(&mut guest);
+        let xstate = build_xstate(&mut guest, GuestMode::X86_64);
+        assert_eq!(xstate.fpstate.sw_reserved.extended_size, 836);
+        assert_eq!(xstate.fpstate.sw_reserved.xstate_size, 832);
         assert_eq!(xstate.fpstate.ftw as u8, guest.x87_tag_abridged);
         assert_eq!((xstate.fpstate.fsw >> 11) & 7, 6);
 
