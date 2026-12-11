@@ -841,12 +841,17 @@ impl LiftCtx<'_, '_> {
             FaultMode::Guest,
             RestartMode::Source,
         )?;
-        let address = match self.direct_address_mode(operand, access)? {
-            Some(address) => address,
-            None => {
-                let address = self.effective_address(operand)?;
-                self.select_address_mode(address, access)?
-            }
+        let address = if self.inst.mnemonic() == Mnemonic::Cmpxchg16b {
+            // This alignment requirement applies independently of the SIMD policy.
+            let address = self.effective_address(operand)?;
+            self.block
+                .alignment_check(self.source, address, Alignment::Known(4))?;
+            self.select_address_mode(address, access)?
+        } else if let Some(address) = self.direct_address_mode(operand, access)? {
+            address
+        } else {
+            let address = self.effective_address(operand)?;
+            self.select_address_mode(address, access)?
         };
         Ok(MemoryValue { address, ty })
     }
