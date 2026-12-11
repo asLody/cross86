@@ -624,8 +624,10 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
         group: Option<&alloc::sync::Arc<crate::fault::SplitLocks>>,
     ) {
         let id = self.thread().identity();
-        self.host_fault_thread
-            .bind_async_driver(driver, entry as usize as u64, group, id);
+        let activity =
+            self.host_fault_thread
+                .bind_async_driver(driver, entry as usize as u64, group, id);
+        self.thread_mut().activity = Some(activity);
     }
 
     fn run_guest_block(

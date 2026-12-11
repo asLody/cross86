@@ -519,7 +519,13 @@ where
                     return self.execution_result_for_error(guest_context, error);
                 }
             };
-            let host_exit_raw = run_host_block_entry(prepared.block, guest_context);
+            let host_exit_raw = if self.frontend_thread.interrupt_pending() {
+                guest_context.runtime.exit =
+                    ExitRecord::with_tag_rip(ExitTag::InstructionBudget, guest_context.rip);
+                encode_host_exit()
+            } else {
+                run_host_block_entry(prepared.block, guest_context)
+            };
             let result = self.complete_block_execution(guest_context, prepared, host_exit_raw)?;
             if result.exit_record.exit_tag() != Some(ExitTag::CodeChanged) {
                 return Ok(result);

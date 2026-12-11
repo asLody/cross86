@@ -178,6 +178,12 @@ pub(crate) struct GuestActivity {
     pending_async_mask: AtomicU64,
 }
 
+impl GuestActivity {
+    pub(crate) fn interrupt_pending(&self) -> bool {
+        self.pending_async_mask.load(Ordering::Acquire) != 0
+    }
+}
+
 #[derive(Debug)]
 struct LinuxHostFaultThreadState {
     active_backend: AtomicPtr<Aarch64Backend>,
@@ -526,7 +532,7 @@ impl LinuxHostFaultThread {
         entry: u64,
         group: Option<&Arc<SplitLocks>>,
         id: crate::thread::LinuxThreadIdentity,
-    ) {
+    ) -> Arc<GuestActivity> {
         if let Some(group) = group {
             group.register(id, &self.thread_state.execution);
             self.thread_state.split_locks = Some(Arc::clone(group));
@@ -537,6 +543,7 @@ impl LinuxHostFaultThread {
         self.thread_state
             .async_driver_entry
             .store(entry, Ordering::Release);
+        Arc::clone(&self.thread_state.execution)
     }
 
     pub(crate) fn resume_host_signal(

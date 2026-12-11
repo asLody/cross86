@@ -245,6 +245,9 @@ where
         link.entry
     })();
     thread.frontend_thread.enter_translated_code();
+    if thread.frontend_thread.interrupt_pending() {
+        return 0;
+    }
     resolved
 }
 

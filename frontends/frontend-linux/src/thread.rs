@@ -49,6 +49,7 @@ pub struct LinuxThread {
     seccomp: SeccompThreadStateHandle,
     signal_frames: Vec<SavedSignalFrame>,
     next_signal_cookie: u64,
+    pub(crate) activity: Option<alloc::sync::Arc<crate::fault::GuestActivity>>,
 }
 
 impl LinuxThread {
@@ -354,6 +355,7 @@ impl LinuxThread {
     pub fn clone_for_guest_clone(&self, request: &LinuxCloneRequest) -> Self {
         let mut cloned = self.clone();
         cloned.identity = LinuxThreadIdentity::default();
+        cloned.activity = None;
         cloned.seccomp = self.seccomp.fork_from_parent();
         cloned.child_tid_on_start =
             (request.writes_child_tid() && request.child_tid != 0).then_some(request.child_tid);
@@ -436,6 +438,12 @@ fn capture_host_signal_mask() -> u64 {
 }
 
 impl FrontendThread for LinuxThread {
+    fn interrupt_pending(&self) -> bool {
+        self.activity
+            .as_ref()
+            .is_some_and(|activity| activity.interrupt_pending())
+    }
+
     fn guest_mode_for_context(
         &self,
         guest_context: &GuestContext,

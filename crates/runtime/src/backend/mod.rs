@@ -693,6 +693,12 @@ pub trait FrontendThread {
     #[inline]
     fn leave_translated_code(&self) {}
 
+    /// A frontend event arrived while compiling a block or resolving a link.
+    #[inline]
+    fn interrupt_pending(&self) -> bool {
+        false
+    }
+
     /// Select the decode mode for the current architectural context.
     ///
     /// Most frontends run a single mode per process and should use
