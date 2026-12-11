@@ -1,4 +1,4 @@
-use aarch64_ir::{AccessSize, GuestMode, Type, ValueId};
+use aarch64_ir::{AccessSize, Type, ValueId};
 use iced_x86::OpKind;
 
 use crate::{
@@ -175,7 +175,7 @@ impl LiftCtx<'_, '_> {
             .block
             .immediate(self.source, index_ty, u64::from(bits - 1))?;
         let index = self.block.and(self.source, raw_index, mask, index_ty)?;
-        let base = self.effective_address(0)?;
+        let (base, offset_ty) = self.effective_offset(0)?;
         let size = match index_ty {
             Type::I16 => AccessSize::Word,
             Type::I32 => AccessSize::Dword,
@@ -183,6 +183,7 @@ impl LiftCtx<'_, '_> {
             _ => return Err(LiftError::UnsupportedType(index_ty)),
         };
         if self.inst.op_kind(1) == OpKind::Immediate8 {
+            let base = self.segment_address(base, offset_ty)?;
             return Ok(MemoryBit {
                 address: self.temporal_address_mode(base, size)?,
                 index,
@@ -204,10 +205,6 @@ impl LiftCtx<'_, '_> {
         let byte_offset = self
             .block
             .shift_left(self.source, element, byte_shift, index_ty)?;
-        let offset_ty = match self.mode {
-            GuestMode::X86 => Type::I32,
-            GuestMode::X86_64 => Type::I64,
-        };
         let byte_offset = match (index_ty.bit_width(), offset_ty.bit_width()) {
             (Some(from), Some(to)) if from < to => {
                 self.block
@@ -218,21 +215,8 @@ impl LiftCtx<'_, '_> {
             }
             _ => byte_offset,
         };
-        let base_ty = self
-            .block
-            .value_type(base)
-            .ok_or(LiftError::UnsupportedOperand {
-                ip: self.inst.ip(),
-                operand: 0,
-            })?;
-        let address = match base_ty {
-            Type::I32 | Type::I64 => self.block.add(self.source, base, byte_offset, base_ty)?,
-            Type::Address32 | Type::Address64 => {
-                self.block
-                    .address_add(self.source, base, byte_offset, base_ty)?
-            }
-            _ => return Err(LiftError::UnsupportedType(base_ty)),
-        };
+        let offset = self.block.add(self.source, base, byte_offset, offset_ty)?;
+        let address = self.segment_address(offset, offset_ty)?;
         let address = self.temporal_address_mode(address, size)?;
         Ok(MemoryBit {
             address,
