@@ -1790,6 +1790,81 @@ fn first_shared_mapping_ends_private_execution_for_both_abis() {
 }
 
 #[test]
+fn read_only_mapping_changes_preserve_unrelated_private_code() {
+    use super::memory::{MemorySyscalls, MmapArgs};
+
+    let fd = hostcalls::memfd_create(c"cross86-read-only", 0)
+        .unwrap_or_else(|errno| panic!("memfd_create: {errno}"));
+    for (private, prot) in [
+        (true, PROT_READ),
+        (true, PROT_READ | PROT_EXEC),
+        (false, PROT_READ),
+    ] {
+        let process = LinuxProcess::new(GuestMode::X86_64);
+        let page = process.host_page_size();
+        hostcalls::ftruncate(fd, page as i64).unwrap_or_else(|errno| panic!("ftruncate: {errno}"));
+        let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+        let mut thread = process.new_thread();
+        let mut guest = GuestContext::default();
+        guest.backend.private_memory = private;
+        for (syscall, arg2, arg3) in [
+            (
+                X64Sysno::mmap,
+                PROT_READ,
+                MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
+            ),
+            (X64Sysno::mprotect, PROT_READ | PROT_WRITE, 0),
+            (X64Sysno::mremap, page, 0),
+            (X64Sysno::munmap, 0, 0),
+        ] {
+            let addr = dispatcher
+                .handle_mmap(
+                    &mut guest,
+                    MmapArgs {
+                        addr: 0,
+                        len: page,
+                        prot,
+                        flags: MAP_PRIVATE,
+                        fd,
+                        offset: 0,
+                    },
+                )
+                .unwrap_or_else(|errno| panic!("file mmap: {errno}"));
+            assert!(process.is_read_only_data(addr));
+            let _ = dispatcher.take_cache_invalidation();
+            guest.gpr[Gpr::Rax.index()] = syscall.nr();
+            guest.gpr[Gpr::Rdi.index()] = addr;
+            guest.gpr[Gpr::Rsi.index()] = page;
+            guest.gpr[Gpr::Rdx.index()] = arg2;
+            guest.gpr[Gpr::R10.index()] = arg3;
+            guest.gpr[Gpr::R8.index()] = u64::MAX;
+            assert_eq!(
+                dispatcher.dispatch_x86_64(&mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            let result = decode_guest_result(guest.gpr[Gpr::Rax.index()]);
+            assert!(result.is_ok(), "{syscall:?}: {result:?}");
+            let expected = if !private {
+                CacheInvalidation::All
+            } else if prot & PROT_EXEC != 0 {
+                CacheInvalidation::Range {
+                    start: addr,
+                    end: addr + page,
+                }
+            } else {
+                CacheInvalidation::Clean
+            };
+            assert_eq!(
+                dispatcher.take_cache_invalidation(),
+                expected,
+                "{syscall:?}"
+            );
+        }
+    }
+    hostcalls::close(fd).unwrap_or_else(|errno| panic!("close: {errno}"));
+}
+
+#[test]
 fn anonymous_mmap_accepts_zero_extended_negative_fd() {
     let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));

@@ -1,7 +1,7 @@
 use super::fd::FdSyscalls;
 use super::fs::FileSyscalls;
 use super::io::IoSyscalls;
-use super::memory::MemorySyscalls;
+use super::memory::{MemorySyscalls, MmapArgs};
 use super::net::NetworkSyscalls;
 use super::numbers::X86Sysno;
 use super::path::PathSyscalls;
@@ -1089,16 +1089,14 @@ impl LinuxSyscallDispatcher {
                 dispatch_x86_result!(thread, guest, syscall, self.handle_mmap32(guest, args.ebx))
             }
             X86Sysno::mmap2 => {
-                if args.esi & MAP_SHARED != 0 {
-                    crate::host_tso::share_memory(guest);
-                }
-                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap2(args))
+                dispatch_x86_result!(thread, guest, syscall, self.handle_mmap2(guest, args))
             }
             X86Sysno::mremap => dispatch_x86_result!(
                 thread,
                 guest,
                 syscall,
                 self.handle_mremap(
+                    guest,
                     args.ebx,
                     args.ecx,
                     args.edx,
@@ -1111,7 +1109,7 @@ impl LinuxSyscallDispatcher {
                     thread,
                     guest,
                     syscall,
-                    self.handle_munmap(args.ebx, args.ecx)
+                    self.handle_munmap(guest, args.ebx, args.ecx)
                 )
             }
             X86Sysno::mprotect => {
@@ -1119,7 +1117,7 @@ impl LinuxSyscallDispatcher {
                     thread,
                     guest,
                     syscall,
-                    self.handle_mprotect(args.ebx, args.ecx, args.edx)
+                    self.handle_mprotect(guest, args.ebx, args.ecx, args.edx)
                 )
             }
             X86Sysno::uname => {
@@ -2496,31 +2494,34 @@ impl LinuxSyscallDispatcher {
 
     fn handle_mmap32(&self, guest: &mut GuestContext, args_addr: u64) -> Result<u64, i32> {
         let args = read_guest_pod::<GuestMmapArgs32>(&self.process, args_addr)?;
-        if u64::from(args.flags) & MAP_SHARED != 0 {
-            crate::host_tso::share_memory(guest);
-        }
         self.handle_mmap(
-            u64::from(args.addr),
-            u64::from(args.len),
-            u64::from(args.prot),
-            u64::from(args.flags),
-            i64::from(args.fd as i32),
-            u64::from(args.offset),
+            guest,
+            MmapArgs {
+                addr: u64::from(args.addr),
+                len: u64::from(args.len),
+                prot: u64::from(args.prot),
+                flags: u64::from(args.flags),
+                fd: args.fd as i32,
+                offset: u64::from(args.offset),
+            },
         )
     }
 
-    fn handle_mmap2(&self, args: X86SyscallArgs) -> Result<u64, i32> {
+    fn handle_mmap2(&self, guest: &mut GuestContext, args: X86SyscallArgs) -> Result<u64, i32> {
         let offset = args
             .ebp
             .checked_shl(X86_MMAP2_PAGE_SHIFT)
             .ok_or(ERRNO_EINVAL)?;
         self.handle_mmap(
-            args.ebx,
-            args.ecx,
-            args.edx,
-            args.esi,
-            i64::from(args.edi_i32()),
-            offset,
+            guest,
+            MmapArgs {
+                addr: args.ebx,
+                len: args.ecx,
+                prot: args.edx,
+                flags: args.esi,
+                fd: args.edi_i32(),
+                offset,
+            },
         )
     }
 

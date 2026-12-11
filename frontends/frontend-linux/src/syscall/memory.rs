@@ -13,6 +13,15 @@ const MPOL_F_NODE: usize = 1 << 0;
 const MPOL_F_ADDR: usize = 1 << 1;
 const MPOL_F_MEMS_ALLOWED: usize = 1 << 2;
 
+pub(super) struct MmapArgs {
+    pub(super) addr: u64,
+    pub(super) len: u64,
+    pub(super) prot: u64,
+    pub(super) flags: u64,
+    pub(super) fd: i32,
+    pub(super) offset: u64,
+}
+
 #[derive(Copy, Clone)]
 struct NumaPolicyQuery {
     mode_addr: u64,
@@ -124,20 +133,24 @@ pub(super) trait MemorySyscalls {
         addr: u64,
         flags: u64,
     ) -> Result<(), i32>;
-    fn handle_mmap(
-        &self,
-        addr: u64,
-        len: u64,
-        prot: u64,
-        flags: u64,
-        fd: i64,
-        offset: u64,
-    ) -> Result<u64, i32>;
+    fn handle_mmap(&self, guest: &mut GuestContext, args: MmapArgs) -> Result<u64, i32>;
     fn handle_brk(&self, new_end: u64) -> Result<BrkResult, i32>;
-    fn handle_munmap(&self, guest_start: u64, guest_len: u64) -> Result<u64, i32>;
-    fn handle_mprotect(&self, guest_start: u64, guest_len: u64, prot: u64) -> Result<u64, i32>;
+    fn handle_munmap(
+        &self,
+        guest: &GuestContext,
+        guest_start: u64,
+        guest_len: u64,
+    ) -> Result<u64, i32>;
+    fn handle_mprotect(
+        &self,
+        guest: &GuestContext,
+        guest_start: u64,
+        guest_len: u64,
+        prot: u64,
+    ) -> Result<u64, i32>;
     fn handle_mremap(
         &self,
+        guest: &GuestContext,
         old_guest_start: u64,
         old_guest_len: u64,
         new_guest_len: u64,
@@ -272,15 +285,18 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
         }
     }
 
-    fn handle_mmap(
-        &self,
-        addr: u64,
-        len: u64,
-        prot: u64,
-        flags: u64,
-        fd: i64,
-        offset: u64,
-    ) -> Result<u64, i32> {
+    fn handle_mmap(&self, guest: &mut GuestContext, args: MmapArgs) -> Result<u64, i32> {
+        let MmapArgs {
+            addr,
+            len,
+            prot,
+            flags,
+            fd,
+            offset,
+        } = args;
+        if flags & MAP_SHARED != 0 {
+            crate::host_tso::share_memory(guest);
+        }
         let sharing = flags & (MAP_PRIVATE | MAP_SHARED);
         if sharing == 0 || sharing == (MAP_PRIVATE | MAP_SHARED) {
             return Err(ERRNO_EINVAL);
@@ -295,10 +311,8 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
             && self.range_intersects_executable_mapping(addr, addr.saturating_add(aligned_len));
         let fixed_replaces_shared_exec_mirror =
             fixed_replace && self.shared_executable_mirror_intersects(addr, aligned_len);
-        let fixed_replaces_read_only_data = fixed_replace
-            && self
-                .process
-                .range_intersects_read_only_data(addr, addr.saturating_add(aligned_len));
+        let fixed_replaces_read_only_data =
+            fixed_replace && self.read_only_loads_depend_on(guest, addr, aligned_len);
         if fixed_noreplace {
             let end = addr.checked_add(aligned_len).ok_or(ERRNO_ENOMEM)?;
             if self.range_intersects_mapping(addr, end) {
@@ -372,10 +386,10 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
             return Err(ERRNO_ENOMEM);
         }
 
-        let stat = hostcalls::fstat(fd as i32)?;
+        let stat = hostcalls::fstat(fd)?;
         let file_size: u64 = stat.st_size.try_into().map_err(|_| ERRNO_EINVAL)?;
         let file_backed_len = file_size.saturating_sub(offset as u64).min(len);
-        let mapping_name = crate::host_path::resolve_open_fd_path(fd as i32)
+        let mapping_name = crate::host_path::resolve_open_fd_path(fd)
             .ok()
             .map(|path| String::from_utf8_lossy(&path).into_owned())
             .unwrap_or_else(|| "[mmap:file]".to_owned());
@@ -384,7 +398,7 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
             file_backed_len,
             perms,
             shared,
-            fd: fd as i32,
+            fd,
             file_identity: crate::memory::FileIdentity {
                 dev: stat.st_dev,
                 ino: stat.st_ino,
@@ -475,7 +489,12 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
         }
     }
 
-    fn handle_munmap(&self, guest_start: u64, guest_len: u64) -> Result<u64, i32> {
+    fn handle_munmap(
+        &self,
+        guest: &GuestContext,
+        guest_start: u64,
+        guest_len: u64,
+    ) -> Result<u64, i32> {
         if guest_len == 0 {
             return Err(ERRNO_EINVAL);
         }
@@ -486,9 +505,7 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
             guest_start.saturating_add(checked_len),
         );
         let invalidate_mirrors = self.shared_executable_mirror_intersects(guest_start, checked_len);
-        let invalidate_ro_data = self
-            .process
-            .range_intersects_read_only_data(guest_start, guest_start.saturating_add(checked_len));
+        let invalidate_ro_data = self.read_only_loads_depend_on(guest, guest_start, checked_len);
         self.process
             .unmap(guest_start, checked_len)
             .map_err(errno_from_memory_op)?;
@@ -500,7 +517,13 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
         Ok(0)
     }
 
-    fn handle_mprotect(&self, guest_start: u64, guest_len: u64, prot: u64) -> Result<u64, i32> {
+    fn handle_mprotect(
+        &self,
+        guest: &GuestContext,
+        guest_start: u64,
+        guest_len: u64,
+        prot: u64,
+    ) -> Result<u64, i32> {
         let checked_len = checked_mapping_len(self.process.host_page_size(), guest_len)?;
         if guest_start.checked_add(checked_len).is_none() {
             return Err(ERRNO_ENOMEM);
@@ -511,9 +534,7 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
             self.shared_executable_mirror_intersects(guest_start, checked_len);
         let new_perms = linux_prot_to_perms(prot);
         let old_ro_data = new_perms.contains(MappingPerms::WRITE)
-            && self
-                .process
-                .range_intersects_read_only_data(guest_start, guest_start + checked_len);
+            && self.read_only_loads_depend_on(guest, guest_start, checked_len);
         self.process
             .protect(guest_start, checked_len, new_perms)
             .map_err(errno_from_memory_op)?;
@@ -527,6 +548,7 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
 
     fn handle_mremap(
         &self,
+        guest: &GuestContext,
         old_guest_start: u64,
         old_guest_len: u64,
         new_guest_len: u64,
@@ -554,13 +576,9 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
             self.shared_executable_mirror_intersects(target, new_checked_len)
         });
         let old_ro_data = old_guest_len != 0
-            && self
-                .process
-                .range_intersects_read_only_data(old_guest_start, old_guest_start.saturating_add(old_checked_len));
-        let new_target_ro_data = new_guest_start.is_some_and(|target| {
-            self.process
-                .range_intersects_read_only_data(target, target.saturating_add(new_checked_len))
-        });
+            && self.read_only_loads_depend_on(guest, old_guest_start, old_checked_len);
+        let new_target_ro_data = new_guest_start
+            .is_some_and(|target| self.read_only_loads_depend_on(guest, target, new_checked_len));
         let remapped = self
             .process
             .remap(
@@ -591,6 +609,15 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
 }
 
 impl LinuxSyscallDispatcher {
+    // Private code uses ordinary loads independent of file permissions.
+    // Once sharing starts, the translator may rely on read-only mappings.
+    fn read_only_loads_depend_on(&self, guest: &GuestContext, start: u64, len: u64) -> bool {
+        !guest.backend.private_memory
+            && self
+                .process
+                .range_intersects_read_only_data(start, start.saturating_add(len))
+    }
+
     fn validate_guest_page_range(
         &self,
         guest_addr: u64,
