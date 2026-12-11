@@ -6,7 +6,6 @@ use crate::memory::HostError;
 
 const GUEST_LOAD_PATH_ENV_PREFIX: &[u8] = b"CROSS86_GUEST_PATH=";
 const GUEST_EXEC_PATH_ENV_PREFIX: &[u8] = b"CROSS86_GUEST_EXEC_PATH=";
-const TRACE_SHARED_ENV_PREFIX: &[u8] = b"CROSS86_TRACE_FD=";
 const LOADER_ENV_PREFIX: &[u8] = b"CROSS86_";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -238,9 +237,6 @@ fn split_guest_exec_env(envp: &[Vec<u8>]) -> GuestExecEnv {
             }
             continue;
         }
-        if entry.starts_with(TRACE_SHARED_ENV_PREFIX) {
-            continue;
-        }
         if entry.starts_with(LOADER_ENV_PREFIX) {
             continue;
         }
@@ -279,7 +275,7 @@ mod tests {
                 program_path.as_bytes(),
                 b"--flag",
             ],
-            [b"A=B".as_slice()],
+            [b"A=B".as_slice(), b"CROSS86_TRACE_FD=512"],
         );
 
         let invocation = env

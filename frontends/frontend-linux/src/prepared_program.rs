@@ -38,23 +38,25 @@ impl LinuxPreparedProgram {
         let invocation = environment
             .invocation_after_frontend(frontend_argv_len)
             .map_err(LinuxPrepareError::HostEnvironment)?;
-        Self::from_invocation_with_loader_env(invocation, config, loader_env)
+        let trace_fd = snap::trace_fd_from_env(environment.envp());
+        Self::from_invocation_with_loader_env(invocation, config, loader_env, trace_fd)
     }
 
     pub fn from_invocation(
         invocation: LinuxInvocation,
         config: LinuxLaunchConfig,
     ) -> Result<Self, LinuxPrepareError> {
-        Self::from_invocation_with_loader_env(invocation, config, Vec::new())
+        let trace_fd = snap::trace_fd_from_env(invocation.envp());
+        Self::from_invocation_with_loader_env(invocation, config, Vec::new(), trace_fd)
     }
 
     fn from_invocation_with_loader_env(
-        mut invocation: LinuxInvocation,
+        invocation: LinuxInvocation,
         config: LinuxLaunchConfig,
         loader_env: Vec<Vec<u8>>,
+        trace_fd: Option<i32>,
     ) -> Result<Self, LinuxPrepareError> {
-        let (resolved_invocation, guest_mode) = resolve_initial_program(invocation)?;
-        invocation = resolved_invocation;
+        let (invocation, guest_mode) = resolve_initial_program(invocation)?;
         let program = program_descriptor(&invocation, guest_mode);
         let resolved_config = config
             .resolve_process_config(&program)
@@ -68,7 +70,7 @@ impl LinuxPreparedProgram {
             crate::config_environment::value_in(&loader_env, b"CROSS86_CACHE_SOCKET")
                 .filter(|path| !path.is_empty())
                 .map(|path| path.to_vec());
-        let trace_shared = snap::install_env(&mut invocation);
+        let trace_shared = snap::install(trace_fd);
         let process = LinuxProcess::with_default_address_space(guest_mode)
             .map_err(LinuxPrepareError::AddressSpace)?;
         process.set_guest_root_prefix(config.guest_root_prefix.clone());

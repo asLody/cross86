@@ -23,6 +23,9 @@ run_guest clone3
 (
     ulimit -Sn 64
     run_guest dup_low 3>&- 4>&-
+    # More execs than descriptors would exhaust the table if each kept a new fd.
+    ulimit -Sn 32
+    run_guest reexec
 )
 
 # Replacing either timer must not force a translation on every iteration.

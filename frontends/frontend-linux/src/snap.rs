@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use runtime::context::{Gpr, GuestContext};
 
-use crate::{LinuxInvocation, LinuxProcess, abi, hostcalls, procfs};
+use crate::{LinuxProcess, abi, hostcalls, procfs};
 
 const ENV_PREFIX: &[u8] = b"CROSS86_TRACE_FD=";
 const TRACE_MAGIC: u64 = 0x4352_4f53_5338_3654;
@@ -134,9 +134,10 @@ impl Drop for TraceShared {
     }
 }
 
-pub(crate) fn install_env(invocation: &mut LinuxInvocation) -> Option<Arc<TraceShared>> {
-    if let Some(fd) = trace_fd_from_env(invocation.envp()) {
-        let fd = elevate_trace_fd(fd)?;
+pub(crate) fn install(trace_fd: Option<i32>) -> Option<Arc<TraceShared>> {
+    if let Some(fd) = trace_fd {
+        // The previous loader already moved this fd out of the guest's way.
+        crate::internal_fd::register(fd);
         match unsafe { TraceShared::attach(fd) } {
             Some(shared) => return Some(Arc::new(shared)),
             None => {
@@ -671,12 +672,23 @@ fn stop_on_guest_event(
     true
 }
 
-fn trace_fd_from_env(envp: &[Vec<u8>]) -> Option<i32> {
+pub(crate) fn trace_fd_from_env(envp: &[Vec<u8>]) -> Option<i32> {
+    // The loader appends its descriptor after the guest's environment.
     let value = envp
         .iter()
+        .rev()
         .find_map(|entry| entry.strip_prefix(ENV_PREFIX))?;
     let text = core::str::from_utf8(value).ok()?;
-    text.parse::<i32>().ok().filter(|fd| *fd >= 0)
+    let fd = text.parse::<i32>().ok().filter(|fd| *fd >= 0)?;
+    // A stale environment entry must never take ownership of an unrelated fd.
+    if hostcalls::fstat(fd).ok()?.st_size != size_of::<TraceTable>() as i64 {
+        return None;
+    }
+    let mut header = [0; 12];
+    (hostcalls::pread(fd, &mut header, 0).ok()? == header.len()
+        && header[..8] == TRACE_MAGIC.to_ne_bytes()
+        && header[8..] == TRACE_VERSION.to_ne_bytes())
+    .then_some(fd)
 }
 
 fn elevate_trace_fd(fd: i32) -> Option<i32> {
@@ -939,4 +951,28 @@ fn apply_regs_to_guest(guest: &mut GuestContext, regs: &X64UserRegs) {
     guest.gs = regs.gs as u16;
     guest.fs_base = regs.fs_base;
     guest.gs_base = regs.gs_base;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_reuse_an_initialized_trace_table() {
+        let fd = hostcalls::memfd_create(c"cross86-test-header", 0)
+            .unwrap_or_else(|errno| panic!("memfd_create: {errno}"));
+        let env = [format!("{ENV_PREFIX_STR}{fd}").into_bytes()];
+        assert_eq!(trace_fd_from_env(&env), None);
+        hostcalls::ftruncate(fd, size_of::<TraceTable>() as i64)
+            .unwrap_or_else(|errno| panic!("ftruncate: {errno}"));
+        assert_eq!(trace_fd_from_env(&env), None);
+        hostcalls::close(fd).unwrap_or_else(|errno| panic!("close: {errno}"));
+
+        let shared = install(None).unwrap_or_else(|| panic!("create trace table"));
+        let env = [
+            b"CROSS86_TRACE_FD=invalid".to_vec(),
+            format!("{ENV_PREFIX_STR}{}", shared.fd()).into_bytes(),
+        ];
+        assert_eq!(trace_fd_from_env(&env), Some(shared.fd()));
+    }
 }
