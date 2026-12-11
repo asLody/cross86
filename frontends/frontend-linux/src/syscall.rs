@@ -295,6 +295,7 @@ const X64_IOCTL_SIOCGSKNS: u64 = 0x894C;
 const X64_IOCTL_SIOCGIFMAP: u64 = 0x8970;
 const X64_IOCTL_SIOCSIFMAP: u64 = 0x8971;
 
+const ERRNO_E2BIG: i32 = 7;
 const ERRNO_EBADF: i32 = crate::abi::EBADF;
 const ERRNO_EFAULT: i32 = 14;
 const ERRNO_EINVAL: i32 = 22;
@@ -2186,6 +2187,7 @@ impl LinuxSyscallDispatcher {
         resume_rip: u64,
     ) -> Result<LinuxCloneRequest, i32> {
         let args = self.read_clone3_args(args_addr, args_size)?;
+        args.validate()?;
         Ok(LinuxCloneRequest::from_clone3_args(
             args, tls_mode, resume_rip,
         ))
@@ -2343,13 +2345,30 @@ impl LinuxSyscallDispatcher {
     }
 
     fn read_clone3_args(&self, args_addr: u64, args_size: u64) -> Result<GuestClone3Args, i32> {
+        if args_size < GuestClone3Args::MIN_SIZE {
+            return Err(ERRNO_EINVAL);
+        }
+        if args_size > self.process.host_page_size() {
+            return Err(ERRNO_E2BIG);
+        }
         if args_addr == 0 {
             return Err(ERRNO_EFAULT);
         }
-
-        let args_size = guest_len_usize(args_size)?;
-        if args_size == 0 {
-            return Err(ERRNO_EINVAL);
+        let args_size = args_size as usize;
+        if args_size > size_of::<GuestClone3Args>() {
+            let mut tail = [0u8; 256];
+            let mut offset = size_of::<GuestClone3Args>();
+            while offset < args_size {
+                let addr = args_addr.checked_add(offset as u64).ok_or(ERRNO_EFAULT)?;
+                let len = tail.len().min(args_size - offset);
+                self.process
+                    .read_memory(addr, &mut tail[..len])
+                    .map_err(|_| ERRNO_EFAULT)?;
+                if tail[..len].iter().any(|&byte| byte != 0) {
+                    return Err(ERRNO_E2BIG);
+                }
+                offset += len;
+            }
         }
 
         let mut args = GuestClone3Args::default();

@@ -6723,3 +6723,24 @@ pub(super) fn open_fd_count_for(target: &fs::Metadata) -> usize {
         .filter(|file| (file.dev(), file.ino()) == (target.dev(), target.ino()))
         .count()
 }
+
+#[test]
+fn clone3_accepts_zero_extensions_and_rejects_invalid_sizes() {
+    let process = LinuxProcess::new(GuestMode::X86_64);
+    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+    let page = process.host_page_size();
+    let base = process
+        .map_anonymous(None, page, MappingPerms::READ | MappingPerms::WRITE, None)
+        .unwrap_or_else(|err| panic!("map clone arguments: {err}"));
+    let read = |addr, len| dispatcher.read_clone3_args(addr, len);
+    for len in [64, 80, 88, 96, page] {
+        assert_eq!(read(base, len), Ok(GuestClone3Args::default()));
+    }
+    assert_eq!(read(base, 63), Err(ERRNO_EINVAL));
+    assert_eq!(read(base, page + 1), Err(ERRNO_E2BIG));
+    assert_eq!(read(base + page - 88, 96), Err(ERRNO_EFAULT));
+    process
+        .write_memory(base + 88, &[1])
+        .unwrap_or_else(|err| panic!("write extension: {err}"));
+    assert_eq!(read(base, 96), Err(ERRNO_E2BIG));
+}
