@@ -251,12 +251,6 @@ impl LinuxHostSignalStack {
 
 impl Drop for LinuxHostSignalStack {
     fn drop(&mut self) {
-        let disabled = abi::HostSignalStack {
-            ss_sp: ptr::null_mut(),
-            ss_flags: abi::SS_DISABLE,
-            ss_size: 0,
-        };
-        let _ = hostcalls::sigaltstack(Some(&disabled), None);
         let _ = hostcalls::munmap(self.mapping, self.mapping_len);
     }
 }
@@ -271,6 +265,19 @@ pub(crate) struct LinuxHostFaultThread {
     scope_bound: bool,
 }
 
+impl Drop for LinuxHostFaultThread {
+    fn drop(&mut self) {
+        if self.signal_stack.is_some() {
+            let disabled = abi::HostSignalStack {
+                ss_sp: ptr::null_mut(),
+                ss_flags: abi::SS_DISABLE,
+                ss_size: 0,
+            };
+            let _ = hostcalls::sigaltstack(Some(&disabled), None);
+        }
+    }
+}
+
 pub(crate) fn reset_after_process_clone() {
     unsafe {
         SIGNAL_INSTALL_LOCK.force_unlock_after_fork();
@@ -279,6 +286,12 @@ pub(crate) fn reset_after_process_clone() {
 }
 
 impl LinuxHostFaultThread {
+    pub(crate) fn after_vfork_exec(&mut self) {
+        // Exec discarded the child's signal stack. Only unmap its backing
+        // storage here, leaving the parent's sigaltstack installed.
+        self.signal_stack = None;
+    }
+
     pub(crate) fn after_process_clone_child(&mut self) {
         self.scope_bound = false;
         let thread_state = self.thread_state.as_ref();

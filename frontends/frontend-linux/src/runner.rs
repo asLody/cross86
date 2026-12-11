@@ -597,6 +597,14 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
         true
     }
 
+    pub(crate) fn prepare_vfork(&mut self) {
+        self.syscall_dispatcher.prepare_vfork();
+    }
+
+    pub(crate) fn after_vfork_exec(&mut self) {
+        self.host_fault_thread.after_vfork_exec();
+    }
+
     pub(crate) fn after_process_clone_child(&mut self) {
         self.host_fault_thread.after_process_clone_child();
     }

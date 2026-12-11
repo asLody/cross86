@@ -20,11 +20,12 @@ mod x86;
 mod xattr;
 
 use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
-use core::ffi::{c_char, c_void};
+use core::cell::{Cell, RefCell};
+use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr;
 use core::slice;
@@ -371,6 +372,7 @@ pub(crate) enum CacheInvalidation {
 pub struct LinuxSyscallDispatcher {
     process: LinuxProcess,
     cache_invalidation: Cell<CacheInvalidation>,
+    vfork_exec: Option<Box<RefCell<Option<ExecArguments>>>>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -453,6 +455,7 @@ impl LinuxSyscallDispatcher {
         Self {
             process,
             cache_invalidation: Cell::new(CacheInvalidation::Clean),
+            vfork_exec: None,
         }
     }
 
@@ -2193,6 +2196,10 @@ impl LinuxSyscallDispatcher {
         ))
     }
 
+    pub(crate) fn prepare_vfork(&mut self) {
+        self.vfork_exec = Some(Box::default());
+    }
+
     fn handle_execve(
         &self,
         pointers: GuestPointerWidth,
@@ -2222,7 +2229,7 @@ impl LinuxSyscallDispatcher {
         let raw_path = read_guest_c_string(&self.process, path_addr)?;
         let guest_argv = guest_c_string_array(&self.process, argv_addr, pointers)?;
         let guest_envp = guest_c_string_array(&self.process, envp_addr, pointers)?;
-        match exec::resolve_guest_exec_request(
+        let (mut args, preserved_fd) = match exec::resolve_guest_exec_request(
             &self.process,
             dirfd,
             raw_path,
@@ -2230,7 +2237,7 @@ impl LinuxSyscallDispatcher {
             guest_argv,
             &guest_envp,
         )? {
-            exec::ExecPlan::ReenterLoader(request) => {
+            exec::ExecPlan::ReenterLoader(mut request) => {
                 let mut loader_env = self.process.loader_env();
                 if let Some(debug_env) = exec::child_debug_env(&loader_env, &request) {
                     loader_env.push(debug_env);
@@ -2239,7 +2246,7 @@ impl LinuxSyscallDispatcher {
                     CString::new(request.load_path.clone()).map_err(|_| ERRNO_EINVAL)?;
                 let loader_path =
                     CString::new(b"/proc/self/exe".as_slice()).map_err(|_| ERRNO_EINVAL)?;
-                let mut loader_argv = bytes_to_c_strings(request.argv.clone())?;
+                let mut loader_argv = bytes_to_c_strings(core::mem::take(&mut request.argv))?;
                 if loader_argv.is_empty() {
                     loader_argv.push(CString::new(Vec::<u8>::new()).map_err(|_| ERRNO_EINVAL)?);
                 }
@@ -2260,37 +2267,36 @@ impl LinuxSyscallDispatcher {
                     let _ = snap::set_regs(&self.process, hostcalls::getpid(), &exec_regs);
                 }
 
-                let argv = c_string_ptrs(&loader_argv);
-                let envp = c_string_ptrs(&loader_envp);
-                match hostcalls::execveat(
-                    crate::abi::AT_FDCWD,
-                    &loader_path,
-                    argv.as_ptr(),
-                    envp.as_ptr(),
-                    0,
-                ) {
-                    Ok(()) => hostcalls::exit_group(127),
-                    Err(errno) => Err(errno),
-                }
+                (
+                    ExecArguments::new(abi::AT_FDCWD, loader_path, loader_argv, loader_envp, 0),
+                    request.preserved_fd.take(),
+                )
             }
             exec::ExecPlan::Native(request) => {
                 let argv = bytes_to_c_strings(request.argv)?;
-                let loader_env = self.process.loader_env();
-                let envp = bytes_to_c_strings(compose_exec_env(&loader_env, &guest_envp))?;
-                let argv = c_string_ptrs(&argv);
-                let envp = c_string_ptrs(&envp);
-                match hostcalls::execveat(
-                    request.dirfd,
-                    &request.path,
-                    argv.as_ptr(),
-                    envp.as_ptr(),
-                    request.flags,
-                ) {
-                    Ok(()) => hostcalls::exit_group(127),
-                    Err(errno) => Err(errno),
-                }
+                let envp =
+                    bytes_to_c_strings(compose_exec_env(&self.process.loader_env(), &guest_envp))?;
+                (
+                    ExecArguments::new(request.dirfd, request.path, argv, envp, request.flags),
+                    None,
+                )
             }
+        };
+        drop(guest_envp);
+        let result = if let Some(storage) = &self.vfork_exec {
+            // Exec replaces the child's stack. Keep the buffers with the runner
+            // that the parent reclaims once the child has left this VM.
+            let mut slot = storage.borrow_mut();
+            let result = slot.insert(args).execute(true);
+            *slot = None;
+            result
+        } else {
+            args.execute(false)
+        };
+        if let Some(fd) = preserved_fd {
+            hostcalls::close_quietly(fd);
         }
+        result
     }
 
     fn handle_sigaltstack(
@@ -3487,11 +3493,48 @@ fn guest_exec_path_override_env(path: &[u8]) -> Result<CString, i32> {
     CString::new(value).map_err(|_| ERRNO_EINVAL)
 }
 
-fn c_string_ptrs(values: &[CString]) -> Vec<*const c_char> {
-    let mut ptrs = Vec::with_capacity(values.len() + 1);
-    ptrs.extend(values.iter().map(|value| value.as_ptr()));
-    ptrs.push(ptr::null());
-    ptrs
+#[derive(Clone, Debug)]
+struct ExecArguments {
+    dirfd: i32,
+    path: CString,
+    argv: Vec<CString>,
+    envp: Vec<CString>,
+    flags: i32,
+    pointers: Vec<usize>,
+}
+
+impl ExecArguments {
+    fn new(dirfd: i32, path: CString, argv: Vec<CString>, envp: Vec<CString>, flags: i32) -> Self {
+        let pointers = Vec::with_capacity(argv.len() + envp.len() + 2);
+        Self {
+            dirfd,
+            path,
+            argv,
+            envp,
+            flags,
+            pointers,
+        }
+    }
+
+    fn execute(&mut self, vfork: bool) -> Result<u64, i32> {
+        self.pointers.clear();
+        for strings in [&self.argv, &self.envp] {
+            self.pointers
+                .extend(strings.iter().map(|s| s.as_ptr() as usize));
+            self.pointers.push(0);
+        }
+        if vfork {
+            crate::allocator::release_thread_cache();
+        }
+        hostcalls::execveat(
+            self.dirfd,
+            &self.path,
+            self.pointers.as_ptr().cast(),
+            self.pointers[self.argv.len() + 1..].as_ptr().cast(),
+            self.flags,
+        )?;
+        hostcalls::exit_group(127)
+    }
 }
 
 fn read_guest_c_string(process: &LinuxProcess, guest_addr: u64) -> Result<Vec<u8>, i32> {

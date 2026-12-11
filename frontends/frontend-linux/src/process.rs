@@ -39,6 +39,7 @@ const RLIMIT_AS_RESOURCE: u32 = 9;
 #[derive(Clone, Debug)]
 pub struct LinuxProcess {
     inner: Arc<ParkingMutex<LinuxProcessInner>>,
+    signal_actions: Arc<ParkingMutex<BTreeMap<i32, GuestSigAction>>>,
     debug_interrupt_epoch: Arc<AtomicU64>,
     guest_mode: GuestMode,
     host_page_size: u64,
@@ -152,7 +153,6 @@ struct LinuxProcessInner {
     pending_module_breakpoints: BTreeSet<PendingModuleBreakpoint>,
     paused_debug_breakpoints: BTreeSet<u64>,
     debug_breakpoint_generation: u64,
-    signal_actions: BTreeMap<i32, GuestSigAction>,
     threads: BTreeMap<u64, LinuxThreadRegistryEntry>,
     rlimit_data: Option<abi::HostRlimit>,
     rlimit_as: Option<abi::HostRlimit>,
@@ -173,6 +173,7 @@ impl LinuxProcess {
         let host_page_size = memory.host_page_size();
         Self {
             debug_interrupt_epoch: Arc::new(AtomicU64::new(0)),
+            signal_actions: Arc::new(ParkingMutex::new(BTreeMap::new())),
             guest_mode,
             host_page_size,
             inner: Arc::new(ParkingMutex::new(LinuxProcessInner {
@@ -192,7 +193,6 @@ impl LinuxProcess {
                 pending_module_breakpoints: BTreeSet::new(),
                 paused_debug_breakpoints: BTreeSet::new(),
                 debug_breakpoint_generation: 0,
-                signal_actions: BTreeMap::new(),
                 threads: BTreeMap::new(),
                 rlimit_data: None,
                 rlimit_as: None,
@@ -215,6 +215,7 @@ impl LinuxProcess {
     pub(crate) fn unlock_after_fork_child(&self) {
         unsafe {
             self.inner.force_unlock_after_fork();
+            self.signal_actions.force_unlock_after_fork();
         }
     }
 
@@ -440,11 +441,16 @@ impl LinuxProcess {
     }
 
     pub(crate) fn signal_action(&self, signal: i32) -> Option<GuestSigAction> {
-        self.inner.lock().signal_actions.get(&signal).copied()
+        self.signal_actions.lock().get(&signal).copied()
+    }
+
+    pub(crate) fn unshare_signal_actions(&mut self) {
+        let actions = self.signal_actions.lock().clone();
+        self.signal_actions = Arc::new(ParkingMutex::new(actions));
     }
 
     pub(crate) fn set_signal_action(&self, signal: i32, action: GuestSigAction) {
-        self.inner.lock().signal_actions.insert(signal, action);
+        self.signal_actions.lock().insert(signal, action);
     }
 
     pub(crate) fn register_thread(&self, thread: &LinuxThread) {

@@ -19,14 +19,6 @@ const EXIT_RUNTIME_FAILURE: i32 = 126;
 const EXIT_GUEST_FAULT: i32 = 125;
 const EXIT_UNHANDLED_SYSCALL: i32 = 38;
 const HOST_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
-const BASE_HOST_THREAD_CLONE_FLAGS: usize = abi::CLONE_VM
-    | abi::CLONE_FS
-    | abi::CLONE_FILES
-    | abi::CLONE_SIGHAND
-    | abi::CLONE_SYSVSEM
-    | abi::CLONE_THREAD;
-const VFORK_BLOCK_MASK: u64 = !0;
-
 struct HostStack {
     base: *mut c_void,
     len: usize,
@@ -44,6 +36,7 @@ struct CloneResources {
 }
 
 struct ThreadStart {
+    process: LinuxProcess,
     resources: CloneResources,
     thread: crate::LinuxThread,
     guest: GuestContext,
@@ -100,18 +93,18 @@ impl<'a> LinuxThreadExecutor<'a> {
         self
     }
 
-    pub(crate) fn run(mut self) -> ! {
-        self.init_thread();
-        let resume = self.debugger_stop(DebuggerStop::Entry);
-        self.apply_debugger_resume(DebuggerStop::Entry, resume);
+    pub(crate) fn run(self) -> ! {
+        Self::start(&mut Some(self))
+    }
 
-        let mut slot = Some(self);
-        let driver = (&raw mut slot).cast::<c_void>();
-        let executor = slot.as_ref().unwrap_or_else(|| unreachable!());
-        executor
-            .runner
-            .bind_async_driver(driver, async_signal_driver);
-        Self::drive_to_exit(&mut slot)
+    fn start(slot: &mut Option<Self>) -> ! {
+        let driver = (slot as *mut Option<Self>).cast::<c_void>();
+        let executor = slot.as_mut().unwrap_or_else(|| unreachable!());
+        executor.init_thread();
+        let resume = executor.debugger_stop(DebuggerStop::Entry);
+        executor.apply_debugger_resume(DebuggerStop::Entry, resume);
+        executor.runner.bind_async_driver(driver, async_signal_driver);
+        Self::drive_to_exit(slot)
     }
 
     fn drive_to_exit(slot: &mut Option<Self>) -> ! {
@@ -425,26 +418,28 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
     }
 
     fn spawn(&mut self, request: LinuxCloneRequest) -> Result<(), i32> {
-        let process = self.runner.process().clone();
-        if let Err(errno) = self.validate(&process, request) {
-            return Err(errno);
-        }
+        let mut process = self.runner.process().clone();
+        self.validate(&process, request)?;
 
         let clone_child = self.runner.setup_clone_child(self.guest, request)?;
         let (_, thread, child_guest) = clone_child.into_parts();
 
-        if !request.is_thread() && !request.uses_shared_host_vm() {
+        if !request.shares_vm() {
             return self.spawn_process_clone(process, request, thread, child_guest);
         }
 
-        let flags = if request.is_thread() {
-            host_thread_clone_flags(request)
-        } else {
-            request.host_process_clone_flags()
-        };
+        if !request.flags.contains(LinuxCloneFlags::SIGHAND) {
+            process.unshare_signal_actions();
+        }
+        if request.is_vfork() {
+            return self.spawn_vfork(process, request, thread, child_guest);
+        }
+
+        let flags = request.host_process_clone_flags();
         let stack = alloc_stack()?;
         let stack_top = stack.top();
         let start = Box::new(ThreadStart {
+            process: process.clone(),
             resources: CloneResources {
                 runtime: self.runtime.clone(),
                 stack,
@@ -488,6 +483,46 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
         Ok(())
     }
 
+    fn spawn_vfork(
+        &mut self,
+        process: LinuxProcess,
+        request: LinuxCloneRequest,
+        thread: crate::LinuxThread,
+        guest: GuestContext,
+    ) -> Result<(), i32> {
+        // The kernel suspends this caller until the child exits or detaches
+        // from our VM at exec. Keep the child's owner here so both paths
+        // release the runner and its mappings, even when exec never returns.
+        let stack = alloc_stack()?;
+        let runtime = self.runtime.runtime();
+        let mut runner = LinuxProcessRunner::with_thread(
+            runtime.engine(),
+            runtime.backend(),
+            process.clone(),
+            thread,
+        );
+        runner.prepare_vfork();
+        let mut child = Box::new(Some(LinuxThreadExecutor::new(self.runtime, runner, guest)));
+        let result = unsafe {
+            hostcalls::spawn_host_thread(
+                request.host_process_clone_flags(),
+                stack.top(),
+                guest_tid_slot_ptr(&process, request.parent_tid),
+                guest_tid_slot_ptr(&process, request.child_tid),
+                vfork_entry,
+                (&raw mut *child).cast(),
+            )
+        };
+        let _ = hostcalls::munmap(stack.base, stack.len);
+        let pid = result?;
+        if let Some(executor) = child.as_mut() {
+            process.unregister_thread(pid);
+            executor.runner.after_vfork_exec();
+        }
+        request.apply_parent_result(self.guest, pid);
+        Ok(())
+    }
+
     fn spawn_process_clone(
         &mut self,
         process: LinuxProcess,
@@ -497,7 +532,6 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
     ) -> Result<(), i32> {
         let parent_tid = guest_tid_slot_ptr(&process, request.parent_tid);
         let child_tid = guest_tid_slot_ptr(&process, request.child_tid);
-        let vfork_barrier = request.is_vfork().then(create_vfork_barrier).transpose()?;
 
         let flag_recipes_guard = backend_aarch64::lock_flag_recipe_pool_for_fork();
         let clone_result = unsafe {
@@ -515,18 +549,11 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
                 if let Some(option) = ptrace_clone_option(request) {
                     snap::inherit_ptrace_state(&process, hostcalls::getpid(), child_pid, option);
                 }
-                if let Some((read_fd, write_fd)) = vfork_barrier {
-                    hostcalls::close_quietly(write_fd);
-                    wait_for_vfork_child(read_fd);
-                }
                 request.apply_parent_result(self.guest, child_pid);
                 Ok(())
             }
             Ok(hostcalls::HostCloneProcessResult::Child) => {
                 unsafe { flag_recipes_guard.unlock_after_fork_child() };
-                if let Some((read_fd, _)) = vfork_barrier {
-                    hostcalls::close_quietly(read_fd);
-                }
                 allocator::reset_global_allocator_after_process_clone();
                 fault::reset_after_process_clone();
                 process.unlock_after_fork_child();
@@ -537,10 +564,6 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
             }
             Err(errno) => {
                 drop(flag_recipes_guard);
-                if let Some((read_fd, write_fd)) = vfork_barrier {
-                    hostcalls::close_quietly(read_fd);
-                    hostcalls::close_quietly(write_fd);
-                }
                 Err(errno)
             }
         }
@@ -554,21 +577,7 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
         {
             return Err(abi::EOPNOTSUPP);
         }
-        if request.is_thread() && !request.shares_vm() {
-            return Err(abi::ENOSYS);
-        }
-        if request.is_thread() {
-            self.validate_thread_clone(process, request)
-        } else {
-            self.validate_process_clone(process, request)
-        }
-    }
-
-    fn validate_thread_clone(
-        &self,
-        process: &LinuxProcess,
-        request: LinuxCloneRequest,
-    ) -> Result<(), i32> {
+        request.validate_sharing()?;
         if request.sets_tls() && !is_valid_guest_tls(request.tls) {
             return Err(abi::EPERM);
         }
@@ -582,40 +591,6 @@ impl<'rt, 'run> CloneSpawner<'rt, 'run> {
         }
         Ok(())
     }
-
-    fn validate_process_clone(
-        &self,
-        process: &LinuxProcess,
-        request: LinuxCloneRequest,
-    ) -> Result<(), i32> {
-        if request.is_thread() || request.flags.contains(LinuxCloneFlags::THREAD) {
-            return Err(abi::ENOSYS);
-        }
-        if request.sets_tls() && !is_valid_guest_tls(request.tls) {
-            return Err(abi::EPERM);
-        }
-        if request.writes_parent_tid() {
-            check_tid_slot(process, request.parent_tid)?;
-        }
-        if request.writes_child_tid() || request.clears_child_tid() {
-            check_tid_slot(process, request.child_tid)?;
-        }
-        Ok(())
-    }
-}
-
-fn host_thread_clone_flags(request: LinuxCloneRequest) -> usize {
-    let mut flags = BASE_HOST_THREAD_CLONE_FLAGS;
-    if request.writes_parent_tid() {
-        flags |= LinuxCloneFlags::PARENT_SETTID.bits() as usize;
-    }
-    if request.writes_child_tid() {
-        flags |= LinuxCloneFlags::CHILD_SETTID.bits() as usize;
-    }
-    if request.clears_child_tid() {
-        flags |= LinuxCloneFlags::CHILD_CLEARTID.bits() as usize;
-    }
-    flags
 }
 
 fn ptrace_clone_option(request: LinuxCloneRequest) -> Option<u64> {
@@ -631,42 +606,17 @@ fn ptrace_clone_option(request: LinuxCloneRequest) -> Option<u64> {
     Some(abi::PTRACE_O_TRACEFORK)
 }
 
-fn create_vfork_barrier() -> Result<(i32, i32), i32> {
-    let mut fds = [-1_i32; 2];
-    hostcalls::pipe2(&mut fds, abi::O_CLOEXEC)?;
-    Ok((fds[0], fds[1]))
-}
-
-fn wait_for_vfork_child(read_fd: i32) {
-    let mut poll_fd = abi::HostPollFd {
-        fd: read_fd,
-        events: abi::POLLIN
-            | abi::POLLOUT
-            | abi::POLLRDHUP
-            | abi::POLLERR
-            | abi::POLLHUP
-            | abi::POLLNVAL,
-        revents: 0,
-    };
-    loop {
-        match hostcalls::ppoll(
-            &mut poll_fd,
-            1,
-            core::ptr::null(),
-            &VFORK_BLOCK_MASK,
-            core::mem::size_of::<u64>(),
-        ) {
-            Ok(_) => break,
-            Err(abi::EINTR) => continue,
-            Err(_) => break,
-        }
-    }
-    hostcalls::close_quietly(read_fd);
+unsafe extern "C" fn vfork_entry(arg: *mut c_void) -> ! {
+    // SAFETY: spawn_vfork owns the slot and is blocked for the entire
+    // duration of this task's access to the shared address space.
+    let slot = unsafe { &mut *arg.cast::<Option<LinuxThreadExecutor<'_>>>() };
+    LinuxThreadExecutor::start(slot)
 }
 
 unsafe extern "C" fn thread_entry(arg: *mut c_void) -> ! {
     // SAFETY: successful clone transfers the start allocation to this task.
     let ThreadStart {
+        process,
         resources,
         thread,
         guest,
@@ -674,7 +624,12 @@ unsafe extern "C" fn thread_entry(arg: *mut c_void) -> ! {
     let mut resources = ManuallyDrop::new(resources);
     let owner = NonNull::from(&mut *resources);
     let runtime = &resources.runtime;
-    let runner = runtime.new_runner_for_thread(thread);
+    let runner = LinuxProcessRunner::with_thread(
+        runtime.runtime().engine(),
+        runtime.runtime().backend(),
+        process,
+        thread,
+    );
     let mut executor = LinuxThreadExecutor::new(runtime, runner, guest);
     executor.clone_resources = Some(owner);
     executor.run()
@@ -752,6 +707,7 @@ mod tests {
     fn host_thread_clone_flags_forward_tid_slots_without_guest_tls() {
         let request = LinuxCloneRequest::from_clone_syscall(
             (LinuxCloneFlags::VM
+                | LinuxCloneFlags::SIGHAND
                 | LinuxCloneFlags::THREAD
                 | LinuxCloneFlags::SETTLS
                 | LinuxCloneFlags::PARENT_SETTID
@@ -766,12 +722,13 @@ mod tests {
             0x401234,
         );
 
-        let flags = host_thread_clone_flags(request);
+        let flags = request.host_process_clone_flags();
 
         assert_eq!(
-            flags & BASE_HOST_THREAD_CLONE_FLAGS,
-            BASE_HOST_THREAD_CLONE_FLAGS
+            flags & (abi::CLONE_FS | abi::CLONE_FILES | abi::CLONE_SYSVSEM),
+            0
         );
+        assert_ne!(flags & abi::CLONE_SIGHAND, 0);
         assert_ne!(flags & LinuxCloneFlags::PARENT_SETTID.bits() as usize, 0);
         assert_ne!(flags & LinuxCloneFlags::CHILD_SETTID.bits() as usize, 0);
         assert_ne!(flags & LinuxCloneFlags::CHILD_CLEARTID.bits() as usize, 0);
