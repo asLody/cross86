@@ -91,6 +91,11 @@ jobs:
       - name: Check Linux frontend
         run: cargo check -p frontend-linux --lib --tests
 
+      - name: Run Linux guest tests
+        run: |
+          cargo build -p frontend-linux --bin loader-linux
+          bash frontends/frontend-linux/tests/run-guests.sh target/debug/loader-linux
+
       - name: Run ARM64 runtime and ISA tests
         run: >
           cargo test -p runtime --lib &&
