@@ -188,7 +188,11 @@ impl LowerCtx<'_, '_, '_> {
                     check_daz,
                 )?;
             } else {
-                jit!(writer; fcvt D(converted.index()), S(input.index()))?;
+                jit!(writer;
+                    mrs X(registers.metadata.index()), S3_3_C4_C4_1;
+                    fcvt D(converted.index()), S(input.index());
+                    msr S3_3_C4_C4_1, X(registers.metadata.index())
+                )?;
             }
             converted
         } else {
@@ -590,9 +594,11 @@ impl LowerCtx<'_, '_, '_> {
             jit!(writer; and W(base.index()), W(base.index()), W(valid.index()))?;
         }
         jit!(writer; eor W(base.index()), W(base.index()), #1)?;
+        // FPSR carries pending SIMD exceptions even when x87 status
+        // tracking is disabled. Keep x87 arithmetic in a separate domain.
+        jit!(writer; mrs X(index.index()), S3_3_C4_C4_1)?;
         if let Some(fp_status) = fp_status {
             jit!(writer;
-                mrs X(index.index()), S3_3_C4_C4_1;
                 bic W(fp_status.index()), W(index.index()), #0x1f;
                 bic W(fp_status.index()), W(fp_status.index()), #0x80;
                 msr S3_3_C4_C4_1, X(fp_status.index())
@@ -634,6 +640,8 @@ impl LowerCtx<'_, '_, '_> {
             writer.emit_word(enc::cbnz(0, u32::from(base.index()), 0))?;
             merge_x87_fpsr(writer, state, layout, fp_status, index)?;
             patch_relocation(writer, empty_result, writer.pos(), BranchRelocKind::Cbz19)?;
+        } else {
+            jit!(writer; msr S3_3_C4_C4_1, X(index.index()))?;
         }
         let valid_result = writer.pos();
         writer.emit_word(enc::cbz(0, u32::from(base.index()), 0))?;
@@ -857,7 +865,11 @@ impl LowerCtx<'_, '_, '_> {
                 }
                 CompareSource::Value(register, Type::F32) => {
                     if !self.emitter.config.preserves_extended_x87() && !track_exceptions {
-                        jit!(writer; fcvt D(rhs.index()), S(register.index()))?;
+                        jit!(writer;
+                            mrs X(invalid.index()), S3_3_C4_C4_1;
+                            fcvt D(rhs.index()), S(register.index());
+                            msr S3_3_C4_C4_1, X(invalid.index())
+                        )?;
                     } else {
                         let mxcsr_offset = match bindings.gpr(StateSlot::Mxcsr, Type::I32) {
                             Some(StateBinding::Memory(offset)) => Some(i64::from(offset.get())),
@@ -957,7 +969,9 @@ impl LowerCtx<'_, '_, '_> {
                 set_x87_exception(writer, state, layout, metadata, work, invalid)?;
             } else {
                 jit!(writer;
+                    mrs X(invalid.index()), S3_3_C4_C4_1;
                     fcmp D(lhs.index()), D(rhs.index());
+                    msr S3_3_C4_C4_1, X(invalid.index());
                     cset W(conditions.index()), lt;
                     cset W(invalid.index()), vs;
                     orr W(conditions.index()), W(conditions.index()), W(invalid.index()), lsl #2;
@@ -1454,7 +1468,9 @@ impl LowerCtx<'_, '_, '_> {
         jit!(writer;
             add X(work.index()), X(state.index()), #stack_offset;
             ldr D(value.index()), [X(work.index()), X(index.index()), lsl #3];
-            fcvt S(converted.index()), D(value.index())
+            mrs X(work.index()), S3_3_C4_C4_1;
+            fcvt S(converted.index()), D(value.index());
+            msr S3_3_C4_C4_1, X(work.index())
         )?;
         let fault = match order {
             MemoryOrder::Relaxed => {
@@ -1991,7 +2007,9 @@ impl LowerCtx<'_, '_, '_> {
         let metadata_offset = i64::from(layout.metadata().get());
         let writer = self.writer();
         jit!(writer;
+            mrs X(registers.metadata.index()), S3_3_C4_C4_1;
             scvtf D(converted.index()), X(value.index());
+            msr S3_3_C4_C4_1, X(registers.metadata.index());
             ldr W(registers.metadata.index()), [X(state.index()), #metadata_offset];
             and W(registers.top.index()), W(registers.metadata.index()), #7
         )?;
@@ -2984,7 +3002,9 @@ impl LowerCtx<'_, '_, '_> {
             writer.emit_word(enc::tbnz(1, 31, u32::from(tmp.index()), 0))?;
             patch_relocation(writer, zero, writer.pos(), BranchRelocKind::Cbz19)?;
             jit!(writer;
+                mrs X(tmp.index()), S3_3_C4_C4_1;
                 fsqrt D(val.index()), D(val.index());
+                msr S3_3_C4_C4_1, X(tmp.index());
                 str D(val.index()), [X(base.index()), X(top.index()), lsl #3]
             )?;
             emit_clear_c1(writer, state, layout, tmp)?;
@@ -3146,7 +3166,9 @@ impl LowerCtx<'_, '_, '_> {
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
         let (dst, spill) = self.output_vector(result)?;
+        let saved = self.scratch.take()?;
         let writer = self.writer();
+        jit!(writer; mrs X(saved.index()), S3_3_C4_C4_1)?;
         match kind {
             X87BinaryKind::Add => {
                 jit!(writer; fadd D(dst.index()), D(lhs.index()), D(rhs.index()))?
@@ -3161,6 +3183,7 @@ impl LowerCtx<'_, '_, '_> {
                 jit!(writer; fdiv D(dst.index()), D(lhs.index()), D(rhs.index()))?
             }
         }
+        jit!(writer; msr S3_3_C4_C4_1, X(saved.index()))?;
         self.finish_vector(dst, spill)
     }
 
@@ -3211,7 +3234,12 @@ impl LowerCtx<'_, '_, '_> {
                 ))?;
             }
             ScalarF64UnaryOp::Sqrt => {
-                jit!(self.writer(); fsqrt D(dst.index()), D(input.index()))?;
+                let saved = self.scratch.take()?;
+                jit!(self.writer();
+                    mrs X(saved.index()), S3_3_C4_C4_1;
+                    fsqrt D(dst.index()), D(input.index());
+                    msr S3_3_C4_C4_1, X(saved.index())
+                )?;
             }
         }
         self.finish_vector(dst, spill)
@@ -3227,7 +3255,12 @@ impl LowerCtx<'_, '_, '_> {
         }
         let input = self.input_vector(input)?;
         let (dst, spill) = self.output_vector(result)?;
-        jit!(self.writer(); fcvt D(dst.index()), S(input.index()))?;
+        let saved = self.scratch.take()?;
+        jit!(self.writer();
+            mrs X(saved.index()), S3_3_C4_C4_1;
+            fcvt D(dst.index()), S(input.index());
+            msr S3_3_C4_C4_1, X(saved.index())
+        )?;
         self.finish_vector(dst, spill)
     }
 
@@ -3241,7 +3274,12 @@ impl LowerCtx<'_, '_, '_> {
         }
         let input = self.input_vector(input)?;
         let (dst, spill) = self.output_vector(result)?;
-        jit!(self.writer(); fcvt S(dst.index()), D(input.index()))?;
+        let saved = self.scratch.take()?;
+        jit!(self.writer();
+            mrs X(saved.index()), S3_3_C4_C4_1;
+            fcvt S(dst.index()), D(input.index());
+            msr S3_3_C4_C4_1, X(saved.index())
+        )?;
         self.finish_vector(dst, spill)
     }
 
@@ -3255,7 +3293,12 @@ impl LowerCtx<'_, '_, '_> {
         }
         let input = self.input(input, Width::X64)?;
         let (dst, spill) = self.output_vector(result)?;
-        jit!(self.writer(); scvtf D(dst.index()), X(input.index()))?;
+        let saved = self.scratch.take()?;
+        jit!(self.writer();
+            mrs X(saved.index()), S3_3_C4_C4_1;
+            scvtf D(dst.index()), X(input.index());
+            msr S3_3_C4_C4_1, X(saved.index())
+        )?;
         self.finish_vector(dst, spill)
     }
 
@@ -3306,7 +3349,9 @@ impl LowerCtx<'_, '_, '_> {
         };
         let writer = &mut self.emitter.writer;
         jit!(writer;
+            mrs X(tmp.index()), S3_3_C4_C4_1;
             fcmp D(lhs.index()), D(rhs.index());
+            msr S3_3_C4_C4_1, X(tmp.index());
             cset W(dst.index()), lt;
             cset W(tmp.index()), vs;
             orr W(dst.index()), W(dst.index()), W(tmp.index()), lsl #2;
@@ -3367,6 +3412,7 @@ impl LowerCtx<'_, '_, '_> {
         let tmp = self.scratch.take()?;
         let indef = self.scratch.take()?;
         let writer = self.writer();
+        jit!(writer; mrs X(tmp.index()), S3_3_C4_C4_1)?;
         if operation.truncates() {
             writer.emit_word(enc::fcvtzs_scalar(
                 1,
@@ -3382,7 +3428,10 @@ impl LowerCtx<'_, '_, '_> {
                 u32::from(src.index()),
             ))?;
         }
-        jit!(writer; fcmp D(src.index()), D(src.index()))?;
+        jit!(writer;
+            fcmp D(src.index()), D(src.index());
+            msr S3_3_C4_C4_1, X(tmp.index())
+        )?;
         match operation.size() {
             AccessSize::Word => {
                 jit!(writer; sxth X(tmp.index()), W(dst.index()))?;
@@ -3906,55 +3955,38 @@ fn convert_x87_f32(
     const FPCR_FIZ: u32 = 1;
     const FPCR_FZ: u32 = 1 << 24;
 
-    if !track_exceptions {
-        if let Some(mxcsr_offset) = mxcsr_offset {
-            jit!(writer; ldr W(registers.work.index()), [X(state.index()), #mxcsr_offset])?;
-            let ftz = writer.pos();
-            writer.emit_word(enc::tbnz(0, 15, u32::from(registers.work.index()), 0))?;
-            let daz = if check_daz {
-                let pos = writer.pos();
-                writer.emit_word(enc::tbnz(0, 6, u32::from(registers.work.index()), 0))?;
-                Some(pos)
-            } else {
-                None
-            };
-            jit!(writer; fcvt D(dst.index()), S(src.index()))?;
-            let done = writer.pos();
-            writer.emit_word(enc::b(0))?;
-            let slow = writer.pos();
-            patch_relocation(writer, ftz, slow, BranchRelocKind::Tbz14)?;
-            if let Some(daz) = daz {
-                patch_relocation(writer, daz, slow, BranchRelocKind::Tbz14)?;
-            }
-            jit!(writer;
-                mrs X(registers.saved_fpcr.index()), S3_3_C4_C4_0;
-                bic W(registers.work.index()), W(registers.saved_fpcr.index()), #FPCR_FZ;
-                bic W(registers.work.index()), W(registers.work.index()), #FPCR_FIZ;
-                msr S3_3_C4_C4_0, X(registers.work.index());
-                fcvt D(dst.index()), S(src.index());
-                msr S3_3_C4_C4_0, X(registers.saved_fpcr.index())
-            )?;
-            patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
-            return Ok(());
+    if !track_exceptions && let Some(mxcsr_offset) = mxcsr_offset {
+        jit!(writer;
+            mrs X(registers.saved_fpsr.index()), S3_3_C4_C4_1;
+            ldr W(registers.work.index()), [X(state.index()), #mxcsr_offset]
+        )?;
+        let ftz = writer.pos();
+        writer.emit_word(enc::tbnz(0, 15, u32::from(registers.work.index()), 0))?;
+        let daz = if check_daz {
+            let pos = writer.pos();
+            writer.emit_word(enc::tbnz(0, 6, u32::from(registers.work.index()), 0))?;
+            Some(pos)
+        } else {
+            None
+        };
+        jit!(writer; fcvt D(dst.index()), S(src.index()))?;
+        let done = writer.pos();
+        writer.emit_word(enc::b(0))?;
+        let slow = writer.pos();
+        patch_relocation(writer, ftz, slow, BranchRelocKind::Tbz14)?;
+        if let Some(daz) = daz {
+            patch_relocation(writer, daz, slow, BranchRelocKind::Tbz14)?;
         }
         jit!(writer;
             mrs X(registers.saved_fpcr.index()), S3_3_C4_C4_0;
             bic W(registers.work.index()), W(registers.saved_fpcr.index()), #FPCR_FZ;
             bic W(registers.work.index()), W(registers.work.index()), #FPCR_FIZ;
-            eor W(registers.saved_fpsr.index()), W(registers.work.index()), W(registers.saved_fpcr.index())
-        )?;
-        let fast = writer.pos();
-        writer.emit_word(enc::cbz(0, u32::from(registers.saved_fpsr.index()), 0))?;
-        jit!(writer;
             msr S3_3_C4_C4_0, X(registers.work.index());
             fcvt D(dst.index()), S(src.index());
             msr S3_3_C4_C4_0, X(registers.saved_fpcr.index())
         )?;
-        let done = writer.pos();
-        writer.emit_word(enc::b(0))?;
-        patch_relocation(writer, fast, writer.pos(), BranchRelocKind::Cbz19)?;
-        jit!(writer; fcvt D(dst.index()), S(src.index()))?;
         patch_relocation(writer, done, writer.pos(), BranchRelocKind::B26)?;
+        jit!(writer; msr S3_3_C4_C4_1, X(registers.saved_fpsr.index()))?;
         return Ok(());
     }
 
@@ -3986,7 +4018,10 @@ fn convert_x87_f32(
     )?;
     patch_relocation(writer, converted, writer.pos(), BranchRelocKind::B26)?;
     jit!(writer; msr S3_3_C4_C4_1, X(registers.saved_fpsr.index()))?;
-    merge_x87_fpsr(writer, state, layout, registers.work, registers.saved_fpcr)
+    if track_exceptions {
+        merge_x87_fpsr(writer, state, layout, registers.work, registers.saved_fpcr)?;
+    }
+    Ok(())
 }
 
 fn merge_x87_fpsr(
@@ -3997,12 +4032,8 @@ fn merge_x87_fpsr(
     work: Gpr,
 ) -> Result<(), CompileError> {
     let status_offset = i64::from(layout.status().get());
+    crate::compile::emit_x86_fp_status(writer, fpsr.index(), work.index())?;
     jit!(writer;
-        ubfx W(work.index()), W(fpsr.index()), #7, #1;
-        lsl W(work.index()), W(work.index()), #1;
-        bfi W(work.index()), W(fpsr.index()), #0, #1;
-        ubfx W(fpsr.index()), W(fpsr.index()), #1, #4;
-        orr W(work.index()), W(work.index()), W(fpsr.index()), lsl #2;
         ldrh W(fpsr.index()), [X(state.index()), #status_offset];
         orr W(fpsr.index()), W(fpsr.index()), W(work.index());
         strh W(fpsr.index()), [X(state.index()), #status_offset]

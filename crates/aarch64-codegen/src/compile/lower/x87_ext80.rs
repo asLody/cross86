@@ -1632,9 +1632,18 @@ impl LowerCtx<'_, '_, '_> {
         let t1 = self.scratch.take()?;
         let t2 = self.scratch.take()?;
         let writer = &mut self.emitter.writer;
-        jit!(writer; fcmp D(value.index()), D(value.index()))?;
+        // Classify NaNs using the magnitude bits. A floating compare on
+        // a signaling NaN or subnormal would modify the live SIMD flags.
+        jit!(writer; mov X(t1.index()), #0xffe0_0000_0000_0000_u64)?;
+        let test_nan = |writer: &mut CodeWriter<'_>, input: VectorRegister| {
+            jit!(writer;
+                fmov X(t0.index()), D(input.index());
+                cmp X(t1.index()), X(t0.index()), lsl #1
+            )
+        };
+        test_nan(writer, value)?;
         let is_nan = writer.pos();
-        jit!(writer; b.vs 0_i64)?;
+        jit!(writer; b.lo 0_i64)?;
         if dst != value {
             jit!(writer; fmov D(dst.index()), D(value.index()))?;
         }
@@ -1643,12 +1652,12 @@ impl LowerCtx<'_, '_, '_> {
 
         let nan_pos = writer.pos();
         patch_relocation(writer, is_nan, nan_pos, BranchRelocKind::BCond19)?;
-        jit!(writer; fcmp D(lhs.index()), D(lhs.index()))?;
+        test_nan(writer, lhs)?;
         let lhs_nan = writer.pos();
-        jit!(writer; b.vs 0_i64)?;
-        jit!(writer; fcmp D(rhs.index()), D(rhs.index()))?;
+        jit!(writer; b.lo 0_i64)?;
+        test_nan(writer, rhs)?;
         let rhs_nan = writer.pos();
-        jit!(writer; b.vs 0_i64)?;
+        jit!(writer; b.lo 0_i64)?;
         emit_constant(writer, Width::X64, t0, 0xfff8_0000_0000_0000)?;
         jit!(writer; fmov D(dst.index()), X(t0.index()))?;
         let fixed_done = writer.pos();
@@ -1657,9 +1666,9 @@ impl LowerCtx<'_, '_, '_> {
         let lhs_nan_pos = writer.pos();
         patch_relocation(writer, lhs_nan, lhs_nan_pos, BranchRelocKind::BCond19)?;
         let (only_lhs_nan, both_done) = if lhs != rhs {
-            jit!(writer; fcmp D(rhs.index()), D(rhs.index()))?;
+            test_nan(writer, rhs)?;
             let only_lhs = writer.pos();
-            jit!(writer; b.vc 0_i64)?;
+            jit!(writer; b.hs 0_i64)?;
             jit!(writer;
                 fmov X(t0.index()), D(lhs.index());
                 fmov X(t1.index()), D(rhs.index());

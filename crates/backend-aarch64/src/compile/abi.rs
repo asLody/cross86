@@ -1340,8 +1340,10 @@ impl RuntimeStubs {
         words.push(enc::b(0));
         let recovery_offset =
             byte_offset(words.len()).unwrap_or_else(|_| unreachable!("shared code is small"));
-        emit_guest_fp_leave(&mut words)
-            .unwrap_or_else(|_| unreachable!("guest FP state offsets are encodable"));
+        // Recovery already merged the captured FPSR. A signal handler may
+        // have replaced MXCSR since then, so do not replay the old flags.
+        emit_host_fp_restore(&mut words)
+            .unwrap_or_else(|_| unreachable!("host FP state offsets are encodable"));
         let host_return = words.len();
         emit_host_return(&mut words);
         words[return_to_host] = enc::b(
@@ -3423,6 +3425,7 @@ fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
     let work = ABI_SCRATCH;
     append_jit(words, |writer| {
         jit!(writer;
+            msr S3_3_C4_C4_1, XZR;
             mrs X(orig), S3_3_C4_C4_0;
             ldr W(work), [X(STATE_BASE), #mxcsr];
             mov X(fpcr), X(orig)
@@ -3448,7 +3451,31 @@ fn emit_guest_fp_enter(words: &mut Vec<u32>, afp: bool) -> Result<(), BackendErr
 fn emit_guest_fp_leave(words: &mut Vec<u32>) -> Result<(), BackendError> {
     let cur = CODEGEN_RESULT;
     let host = ABI_SCRATCH;
-    append_jit(words, |writer| jit!(writer; mrs X(cur), S3_3_C4_C4_0))?;
+    // Direct links keep accumulating in FPSR. Publish the guest status
+    // before the resolver, state save or a return to the host.
+    let mxcsr = GuestContextLayout::MXCSR as i64;
+    words.push(enc::mrs(cur.into(), enc::FPSR_SYSREG));
+    let empty = words.len();
+    words.push(enc::cbz(0, cur.into(), 0));
+    append_jit(words, |writer| {
+        jit!(writer; ldr W(CACHE_ADDR), [X(STATE_BASE), #mxcsr])?;
+        aarch64_codegen::emit_mxcsr(writer, CACHE_ADDR, cur, host, cur)?;
+        jit!(writer; str W(cur), [X(STATE_BASE), #mxcsr])
+    })?;
+    words[empty] = enc::cbz(0, cur.into(), branch19_delta(empty, words.len())?);
+    emit_host_fp_restore(words)
+}
+
+fn emit_host_fp_restore(words: &mut Vec<u32>) -> Result<(), BackendError> {
+    let cur = CODEGEN_RESULT;
+    let host = ABI_SCRATCH;
+    append_jit(words, |writer| {
+        jit!(writer;
+            ldr X(host), [sp, #HOST_FP_SAVE_OFFSET + 8];
+            msr S3_3_C4_C4_1, X(host);
+            mrs X(cur), S3_3_C4_C4_0
+        )
+    })?;
     if cfg!(target_arch = "arm64ec") {
         append_jit(
             words,

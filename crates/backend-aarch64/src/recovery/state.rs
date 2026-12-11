@@ -14,6 +14,10 @@ pub trait MachineState {
         None
     }
 
+    fn fpsr(&self) -> Option<u32> {
+        None
+    }
+
     fn stack_pointer(&self) -> Option<u64> {
         None
     }
@@ -73,6 +77,16 @@ impl<S: super::MachineState> RecoveryReader<'_, S> {
         context.gpr = guest_gprs;
         context.xmm = guest_vectors;
         context.arithmetic_flags = arithmetic_flags;
+        if let Some(fpsr) = self.machine.fpsr() {
+            // The interrupted guest may reach a signal handler without
+            // going through the normal dispatcher exit.
+            let denormal = if context.mxcsr & (1 << 6) == 0 {
+                (fpsr >> 6) & 2
+            } else {
+                0
+            };
+            context.mxcsr |= (fpsr & 1) | denormal | ((fpsr & 0x1e) << 1);
+        }
         let entry_x87_top = context.x87_top & 7;
         if let Some(word_offset) = word_offset {
             self.tail

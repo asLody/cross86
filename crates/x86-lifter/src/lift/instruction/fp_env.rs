@@ -20,6 +20,7 @@ impl LiftCtx<'_, '_> {
             return self.unsupported_operand(0);
         }
         let mxcsr = self.state.mxcsr(self.block)?;
-        destination.write(self, mxcsr)
+        let value = self.block.merge_fp_status(self.source, mxcsr)?;
+        destination.write(self, value)
     }
 }

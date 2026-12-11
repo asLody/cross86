@@ -68,8 +68,8 @@ mxcsr = 0x00003f80
   00 00 00 00 00 00 f0 3f 00 00 00 00 00 00 1e c0
 0x100120d0 =
   00 00 00 00 00 00 00 40 00 00 00 00 00 00 1e c0
-; Fast FP does not accumulate masked precision status in MXCSR.
-0x100120e0 = u32:0x00005f80
+; Inexact rounding sets PE until the next LDMXCSR.
+0x100120e0 = u32:0x00005fa0
 0x100120e4 = u32:0x00003f80
 
 --------

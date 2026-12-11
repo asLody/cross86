@@ -61,8 +61,8 @@ r12 = 0x00000000fffffffd
 r13 = 0xfffffffffffffffd
 r14 = 0x8000000000000000
 r15 = 0x0000000080000000
-; Fast FP preserves conversion results but omits masked exception status.
-mxcsr = 0x00001f80
+; Converting infinity or a NaN to a signed integer sets IE.
+mxcsr = 0x00001f81
 
 --------
 movss xmm0, [rbp + 0x00]

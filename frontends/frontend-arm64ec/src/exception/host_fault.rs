@@ -42,6 +42,10 @@ impl MachineState for NativeMachineState<'_> {
         Some(u64::from(self.context.cpsr))
     }
 
+    fn fpsr(&self) -> Option<u32> {
+        Some(self.context.fpsr)
+    }
+
     fn stack_pointer(&self) -> Option<u64> {
         Some(self.context.sp)
     }

@@ -235,6 +235,7 @@ cross86_cached_candidate:
   mov sp, x12
   ldp x9, x24, [sp, #TAIL_FLAGS]
   ldr x10, [sp, #TAIL_FP_STATE]
+  msr fpsr, xzr
   mrs x16, fpcr
   msr nzcv, x6
   eor x16, x16, x10

@@ -25,6 +25,7 @@ impl LowerCtx<'_, '_, '_> {
         let size = FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(size, &[lhs, rhs], u8::MAX)?;
         let work = self.vector_scratch.take()?;
 
         if self.emitter.config.features.contains(Aarch64Features::FCMA) {
@@ -78,6 +79,7 @@ impl LowerCtx<'_, '_, '_> {
         }
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], u8::MAX)?;
         match operation.kind() {
             FpBinaryKind::Add => self.emit_fp_vector(result, |writer, dst| {
                 match operation.size() {
@@ -134,6 +136,7 @@ impl LowerCtx<'_, '_, '_> {
 
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], source_mask)?;
         let needs_mask = source_mask != lane_mask;
         let scratch = if needs_mask || destination_mask != lane_mask {
             Some(self.vector_scratch.take()?)
@@ -164,13 +167,19 @@ impl LowerCtx<'_, '_, '_> {
                 select_fp_broadcast_pair(self.emitter.superblock, lhs, rhs, operation.size());
             let lhs_reg = self.input_vector(sel_lhs)?;
             let rhs_reg = self.input_vector(sel_rhs)?;
+            let (vec, elem, lane) = match matched {
+                Some((true, lane)) => (rhs_reg, lhs_reg, Some(lane)),
+                Some((false, lane)) => (lhs_reg, rhs_reg, Some(lane)),
+                None => (lhs_reg, rhs_reg, None),
+            };
+            if let Some(lane) = lane {
+                self.check_fp_inputs(operation.size(), &[vec], u8::MAX)?;
+                self.check_fp_inputs(operation.size(), &[elem], 1 << lane)?;
+            } else {
+                self.check_fp_inputs(operation.size(), &[vec, elem], u8::MAX)?;
+            }
             return self.emit_fp_vector(result, |writer, dst| {
-                if let Some((lhs_is_broadcast, lane)) = matched {
-                    let (vec, elem) = if lhs_is_broadcast {
-                        (rhs_reg, lhs_reg)
-                    } else {
-                        (lhs_reg, rhs_reg)
-                    };
+                if let Some(lane) = lane {
                     let sz = u32::from(operation.size() == FpSize::F64);
                     writer.emit_word(enc::fmul_elem(
                         1,
@@ -182,12 +191,18 @@ impl LowerCtx<'_, '_, '_> {
                     ))?;
                     Ok(())
                 } else {
-                    emit_packed(writer, operation, dst, lhs_reg, rhs_reg)
+                    emit_packed(writer, operation, dst, vec, elem)
                 }
             });
         }
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        let lanes = if operation.form() == FpBinaryForm::Packed {
+            u8::MAX
+        } else {
+            1
+        };
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], lanes)?;
         let afp = self.emitter.config.features.contains(Aarch64Features::AFP);
         match operation.form() {
             FpBinaryForm::Packed
@@ -229,6 +244,7 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let size = FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(size, &[input], u8::MAX)?;
         self.emit_fp_vector(result, |writer, dst| {
             emit_packed_sqrt(writer, size, dst, input)
         })
@@ -268,6 +284,14 @@ impl LowerCtx<'_, '_, '_> {
         let half =
             VectorHalf::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(
+            FpSize::F32,
+            &[input],
+            match half {
+                VectorHalf::Lower => 3,
+                VectorHalf::Upper => 12,
+            },
+        )?;
         self.emit_fp_vector(result, |writer, dst| match half {
             VectorHalf::Lower => {
                 jit!(writer; fcvtl V(dst.index()).d2, V(input.index()).s2)?;
@@ -286,6 +310,7 @@ impl LowerCtx<'_, '_, '_> {
         input: ValueId,
     ) -> Result<(), CompileError> {
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(FpSize::F64, &[input], u8::MAX)?;
         self.emit_fp_vector(result, |writer, dst| {
             jit!(writer; fcvtn V(dst.index()).s2, V(input.index()).d2)?;
             Ok(())
@@ -300,6 +325,7 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let lower = self.input_vector(lower)?;
         let upper = self.input_vector(upper)?;
+        self.check_fp_inputs(FpSize::F64, &[lower, upper], u8::MAX)?;
         self.emit_fp_vector(result, |writer, dst| {
             jit!(writer;
                 fcvtn V(dst.index()).s2, V(lower.index()).d2
@@ -413,6 +439,12 @@ impl LowerCtx<'_, '_, '_> {
             Some((false, lane)) => (raw_lhs, raw_rhs, Some(lane)),
             None => (raw_lhs, raw_rhs, None),
         };
+        self.check_fp_inputs(operation.size(), &[lhs, addend], u8::MAX)?;
+        self.check_fp_inputs(
+            operation.size(),
+            &[rhs],
+            broadcast_lane.map_or(u8::MAX, |lane| 1 << lane),
+        )?;
         let sign_mask = matches!(
             operation.kind(),
             FpFmaKind::MulAddSub | FpFmaKind::MulSubAdd
@@ -513,6 +545,12 @@ impl LowerCtx<'_, '_, '_> {
             (results[0], [lower_lhs, lower_rhs, lower_addend], lower_lane),
             (results[1], [upper_lhs, upper_rhs, upper_addend], upper_lane),
         ] {
+            self.check_fp_inputs(operation.size(), &[lhs, addend], u8::MAX)?;
+            self.check_fp_inputs(
+                operation.size(),
+                &[rhs],
+                lane.map_or(u8::MAX, |lane| 1 << lane),
+            )?;
             let checkpoint = self.vector_scratch.checkpoint();
             let needed = self.needed(result);
             let (dst, spill) = if needed {
@@ -572,6 +610,7 @@ impl LowerCtx<'_, '_, '_> {
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
         let addend = self.input_vector(addend)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs, addend], 1)?;
         if self.can_write_scalar_zero_upper(
             result,
             merge,
@@ -600,6 +639,7 @@ impl LowerCtx<'_, '_, '_> {
         let size = FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input_value = input;
         let input = self.input_vector(input)?;
+        self.check_fp_inputs(size, &[input], 1)?;
         if self.try_scalar_dest_zero_upper(
             result,
             merge,
@@ -717,10 +757,11 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let operation =
             FpToIntOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if !self.needed(result) {
-            return Ok(());
-        }
         let input = self.input_vector(input)?;
+        if !self.needed(result) {
+            let dst = self.vector_scratch.take()?;
+            return self.emit_vector_fp_to_signed(operation, dst, input);
+        }
         let (dst, spill) = self.output_vector(result)?;
         let source = if dst == input {
             let source = self.vector_scratch.take()?;
@@ -743,9 +784,6 @@ impl LowerCtx<'_, '_, '_> {
             FpToIntOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         if operation.size() != FpSize::F64 {
             return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        if !self.needed(result) {
-            return Ok(());
         }
         let lower = self.input_vector(lower)?;
         let upper = self.input_vector(upper)?;
@@ -771,10 +809,11 @@ impl LowerCtx<'_, '_, '_> {
     ) -> Result<(), CompileError> {
         let target =
             FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if !self.needed(result) {
-            return Ok(());
-        }
         let input = self.input_vector(input)?;
+        if !self.needed(result) {
+            let dst = self.vector_scratch.take()?;
+            return self.emit_vector_signed_to_fp(target, dst, input);
+        }
         let (dst, spill) = self.output_vector(result)?;
         self.emit_vector_signed_to_fp(target, dst, input)?;
         self.finish_vector(dst, spill)
@@ -969,6 +1008,7 @@ impl LowerCtx<'_, '_, '_> {
         emit_indefinite_if_invalid(self.writer(), lower, status)?;
 
         jit!(self.writer();
+            orr X(saved_state.index()), X(saved_state.index()), X(status.index());
             msr S3_3_C4_C4_1, XZR;
             dup V(dst.index()).d2, V(input.index()).d2[1]
         )?;
@@ -980,6 +1020,7 @@ impl LowerCtx<'_, '_, '_> {
         emit_indefinite_if_invalid(self.writer(), upper, status)?;
 
         jit!(self.writer();
+            orr X(saved_state.index()), X(saved_state.index()), X(status.index());
             msr S3_3_C4_C4_1, X(saved_state.index());
             lsr X(status.index()), X(saved_state.index()), #32;
             msr S3_3_C4_C2_0, X(status.index());
@@ -1000,6 +1041,12 @@ impl LowerCtx<'_, '_, '_> {
             FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let input_value = input;
         let input = self.input_vector(input)?;
+        let source = if target == FpSize::F32 {
+            FpSize::F64
+        } else {
+            FpSize::F32
+        };
+        self.check_fp_inputs(source, &[input], 1)?;
         if self.try_scalar_dest_zero_upper(
             result,
             merge,
@@ -1152,6 +1199,7 @@ impl LowerCtx<'_, '_, '_> {
             FpCompareOp::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], 1)?;
         emit_compare(self.writer(), operation.size(), operation.kind(), lhs, rhs)
     }
 
@@ -1165,6 +1213,7 @@ impl LowerCtx<'_, '_, '_> {
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], 1)?;
         let predicate = operation.predicate();
         emit_compare(self.writer(), operation.size(), predicate.kind(), lhs, rhs)?;
         let mask = self.scratch.take()?;
@@ -1194,6 +1243,7 @@ impl LowerCtx<'_, '_, '_> {
             .ok_or(CompileError::InvalidInstruction(self.inst))?;
         let lhs = self.input_vector(lhs)?;
         let rhs = self.input_vector(rhs)?;
+        self.check_fp_inputs(operation.size(), &[lhs, rhs], u8::MAX)?;
         let predicate = operation.predicate();
 
         if self.needed(result)
@@ -1390,13 +1440,94 @@ impl LowerCtx<'_, '_, '_> {
         }
     }
 
+    // With AH clear, ordinary arithmetic can consume a subnormal without
+    // setting IDC. Test only the active lanes and keep NZCV unchanged.
+    fn check_fp_inputs(
+        &mut self,
+        size: FpSize,
+        operands: &[VectorRegister],
+        lanes: u8,
+    ) -> Result<(), CompileError> {
+        if self.emitter.config.features.contains(Aarch64Features::AFP) {
+            return Ok(());
+        }
+        let mut gprs = self.scratch;
+        let bits = gprs.take()?;
+        let mut vectors = self.vector_scratch;
+        let packed = vectors.try_take().zip(vectors.try_take());
+        let (all, magnitude, fraction_bits) = match size {
+            FpSize::F32 => (0b1111, 0x7fff_ffff_i64, 23),
+            FpSize::F64 => (0b0011, 0x7fff_ffff_ffff_ffff_i64, 52),
+        };
+        let active = lanes & all;
+        let mut writer = self.writer();
+        for (index, &src) in operands.iter().enumerate() {
+            if operands[..index].contains(&src) {
+                continue;
+            }
+            if active == all
+                && let Some((magnitudes, mask)) = packed
+            {
+                // Drop the sign and keep only magnitudes below the smallest
+                // normal value. Both signs of zero reduce to zero.
+                match size {
+                    FpSize::F32 => jit!(writer;
+                        mov W(bits.index()), #0x01000000;
+                        dup V(mask.index()).s4, W(bits.index());
+                        shl V(magnitudes.index()).s4, V(src.index()).s4, #1;
+                        cmhi V(mask.index()).s4, V(mask.index()).s4, V(magnitudes.index()).s4
+                    )?,
+                    FpSize::F64 => jit!(writer;
+                        mov X(bits.index()), #0x0020000000000000_i64;
+                        dup V(mask.index()).d2, X(bits.index());
+                        shl V(magnitudes.index()).d2, V(src.index()).d2, #1;
+                        cmhi V(mask.index()).d2, V(mask.index()).d2, V(magnitudes.index()).d2
+                    )?,
+                }
+                jit!(writer;
+                    and V(mask.index()).b16, V(mask.index()).b16, V(magnitudes.index()).b16;
+                    umaxv V(mask.index()).b[0], V(mask.index()).b16;
+                    umov W(bits.index()), V(mask.index()).b[0];
+                    cbz W(bits.index()), >next;
+                    mrs X(bits.index()), S3_3_C4_C4_1;
+                    orr W(bits.index()), W(bits.index()), #0x80;
+                    msr S3_3_C4_C4_1, X(bits.index());
+                    next:
+                )?;
+                continue;
+            }
+            let mut remaining = active;
+            while remaining != 0 {
+                let lane = remaining.trailing_zeros();
+                remaining &= remaining - 1;
+                match size {
+                    FpSize::F32 => jit!(writer; umov W(bits.index()), V(src.index()).s[lane])?,
+                    FpSize::F64 => jit!(writer; umov X(bits.index()), V(src.index()).d[lane])?,
+                }
+                jit!(writer;
+                    and X(bits.index()), X(bits.index()), #magnitude;
+                    cbz X(bits.index()), >next;
+                    lsr X(bits.index()), X(bits.index()), #fraction_bits;
+                    cbnz X(bits.index()), >next;
+                    mrs X(bits.index()), S3_3_C4_C4_1;
+                    orr W(bits.index()), W(bits.index()), #0x80;
+                    msr S3_3_C4_C4_1, X(bits.index());
+                    next:
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn emit_fp_vector(
         &mut self,
         result: ValueId,
         emit: impl FnOnce(&mut CodeWriter<'_>, VectorRegister) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
+        // An overwritten result can still raise a guest SIMD exception.
         if !self.needed(result) {
-            return Ok(());
+            let dst = self.vector_scratch.take()?;
+            return emit(self.writer(), dst);
         }
         let (dst, spill) = self.output_vector(result)?;
         emit(self.writer(), dst)?;
@@ -1410,6 +1541,23 @@ impl LowerCtx<'_, '_, '_> {
         dst: VectorRegister,
         input: VectorRegister,
     ) -> Result<(), CompileError> {
+        // Fixed-direction FRINT instructions do not set IXC. FRINTX on
+        // the same input detects the fractional lanes in any rounding mode.
+        if operation.mode() != FpRoundMode::Current && !operation.suppresses_precision() {
+            let discard = if dst == input {
+                self.vector_scratch.take()?
+            } else {
+                dst
+            };
+            emit_round(
+                self.writer(),
+                form,
+                operation.size(),
+                RoundInstruction::Exact,
+                discard,
+                input,
+            )?;
+        }
         let instruction = match operation.mode() {
             FpRoundMode::NearestEven => RoundInstruction::NearestEven,
             FpRoundMode::TowardNegative => RoundInstruction::TowardNegative,
@@ -2482,19 +2630,19 @@ fn emit_scalar(
             fmax D(dst.index()), D(lhs.index()), D(rhs.index())
         )?,
         (FpBinaryKind::Min, FpSize::F32) => jit!(writer;
-            fcmp S(lhs.index()), S(rhs.index());
+            fcmpe S(lhs.index()), S(rhs.index());
             fcsel S(dst.index()), S(lhs.index()), S(rhs.index()), mi
         )?,
         (FpBinaryKind::Min, FpSize::F64) => jit!(writer;
-            fcmp D(lhs.index()), D(rhs.index());
+            fcmpe D(lhs.index()), D(rhs.index());
             fcsel D(dst.index()), D(lhs.index()), D(rhs.index()), mi
         )?,
         (FpBinaryKind::Max, FpSize::F32) => jit!(writer;
-            fcmp S(lhs.index()), S(rhs.index());
+            fcmpe S(lhs.index()), S(rhs.index());
             fcsel S(dst.index()), S(lhs.index()), S(rhs.index()), gt
         )?,
         (FpBinaryKind::Max, FpSize::F64) => jit!(writer;
-            fcmp D(lhs.index()), D(rhs.index());
+            fcmpe D(lhs.index()), D(rhs.index());
             fcsel D(dst.index()), D(lhs.index()), D(rhs.index()), gt
         )?,
     }

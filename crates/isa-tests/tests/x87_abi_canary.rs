@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use backend_aarch64::cpuid::CpuidTable;
-use backend_aarch64::{Aarch64Backend, TranslationOptions};
+use backend_aarch64::{Aarch64Backend, HostFeatures, TranslationOptions};
 use isa_tests::backpatch_signal::BackpatchSignalGuard;
 use isa_tests::detect::detect_host_features;
 use runtime::code::{CodeHeap, CodeHeapConfig, CodeHeapPlatform};
@@ -199,10 +199,18 @@ fn assert_canaries_preserved(before: &GuestContext, after: &GuestContext, label:
 }
 
 fn run_jit_snippet(code: &[u8], ctx: &mut GuestContext) {
-    let host_features = detect_host_features();
-    let platform = test_platform();
     let mut options = TranslationOptions::default();
     options.semantics.x87_exceptions = backend_aarch64::X87ExceptionMode::StatusOnly;
+    run_with_options(code, ctx, options, detect_host_features());
+}
+
+fn run_with_options(
+    code: &[u8],
+    ctx: &mut GuestContext,
+    options: TranslationOptions,
+    host_features: HostFeatures,
+) {
+    let platform = test_platform();
     let backend = Arc::new(Aarch64Backend::new(host_features, options, platform));
     let code_base = 0x20_0000_u64;
     let frontend = MemFrontend {
@@ -236,6 +244,60 @@ fn run_jit_snippet(code: &[u8], ctx: &mut GuestContext) {
         }
     }
     panic!("snippet did not reach int3 trap");
+}
+
+#[test]
+fn simd_status_is_separate_from_host_and_x87_exceptions() {
+    let mut ctx = GuestContext::default();
+    ctx.xmm[0][..4].copy_from_slice(&1.0f32.to_le_bytes());
+    ctx.x87_stack[0] = 3.0f64.to_bits();
+    ctx.x87_tag_abridged = 1;
+    let code = [
+        0xf3, 0x0f, 0x5e, 0xc1, // divss xmm0,xmm1
+        0xd9, 0xfa, // fsqrt
+        0xcc, // int3
+    ];
+    let mut options = TranslationOptions::default();
+    options.semantics = backend_aarch64::SemanticPolicy::performance();
+    options.x87_precision = backend_aarch64::X87Precision::Double;
+
+    let original: u64;
+    let restored: u64;
+    let host = 0x0800_0011_u64;
+    unsafe {
+        core::arch::asm!("mrs {}, fpsr", out(reg) original, options(nostack));
+        core::arch::asm!("msr fpsr, {}", in(reg) host, options(nostack));
+    }
+    run_with_options(&code, &mut ctx, options, detect_host_features());
+    unsafe {
+        core::arch::asm!("mrs {}, fpsr", out(reg) restored, options(nostack));
+        core::arch::asm!("msr fpsr, {}", in(reg) original, options(nostack));
+    }
+    assert_eq!(restored, host);
+    assert_eq!(ctx.mxcsr, 0x1f84);
+    assert_eq!(ctx.x87_stack[0], 3.0f64.sqrt().to_bits());
+}
+
+#[test]
+fn denormal_status_respects_daz_and_active_lanes_with_or_without_afp() {
+    let features = detect_host_features();
+    for host in [features, features - HostFeatures::AFP] {
+        let scalar = &[0xf3, 0x0f, 0x58, 0xc0, 0xcc][..]; // addss xmm0,xmm0
+        let packed = &[0x0f, 0x58, 0xc0, 0xcc][..]; // addps xmm0,xmm0
+        for (code, lane, initial, expected) in [
+            (scalar, 0, 0x1f80, 0x1f82),
+            (scalar, 3, 0x1f80, 0x1f80),
+            (packed, 3, 0x1f80, 0x1f82),
+            (packed, 3, 0x1fc0, 0x1fc0),
+            (packed, 3, 0x1fc2, 0x1fc2),
+        ] {
+            let mut ctx = GuestContext::default();
+            ctx.mxcsr = initial;
+            ctx.xmm[0][lane * 4] = 1;
+            run_with_options(code, &mut ctx, TranslationOptions::default(), host);
+            assert_eq!(ctx.mxcsr, expected, "host={host:?} lane={lane}");
+        }
+    }
 }
 
 #[test]

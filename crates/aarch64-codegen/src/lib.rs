@@ -16,7 +16,7 @@ pub use compile::{
     GuestAddressSlot, HelperBinding, InterruptPoll, MemoryAccessKind, NativeFlags,
     RandomFallbackBinding, RecoveryImmediate, RecoveryScalar, RegisterBank, RuntimeCallBinding,
     SourceMapHeader, SourceMapView, StateBinding, StateBindings, StateOffset, StringFaultSemantics,
-    X87Helper, X87Precision, X87StateBinding, compile, compile_with,
+    X87Helper, X87Precision, X87StateBinding, compile, compile_with, emit_mxcsr,
     emit_preserving_call_stub, emit_preserving_gpr_call_stub,
 };
 pub use register::{

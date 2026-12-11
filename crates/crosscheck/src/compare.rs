@@ -32,7 +32,7 @@ const ALL_TRACKED_FLAGS: u64 =
 const SIGBUS: u8 = 7;
 const SIGSEGV: u8 = 11;
 const XMM_COUNT_X86: usize = 8;
-const MXCSR_CONTROL_MASK: u32 = 0xffc0;
+const MXCSR_MASK: u32 = 0xffff;
 
 /// A single mismatch between cross86 and reference.
 #[derive(Clone, Debug)]
@@ -182,7 +182,7 @@ pub fn compare(
 }
 
 fn compare_mxcsr(cross86: &TestResponse, reference: &TestResponse, mismatches: &mut Vec<Mismatch>) {
-    if cross86.mxcsr & MXCSR_CONTROL_MASK != reference.mxcsr & MXCSR_CONTROL_MASK {
+    if cross86.mxcsr & MXCSR_MASK != reference.mxcsr & MXCSR_MASK {
         mismatches.push(Mismatch::Mxcsr {
             cross86: cross86.mxcsr,
             reference: reference.mxcsr,
@@ -1048,18 +1048,19 @@ mod tests {
     }
 
     #[test]
-    fn compare_ignores_mxcsr_status_bits() {
+    fn compare_reports_each_mxcsr_exception_flag() {
         let left = TestResponse {
             mxcsr: 0x0000_1f80,
             ..TestResponse::default()
         };
-        let right = TestResponse {
-            mxcsr: 0x0000_1fbf,
-            ..TestResponse::default()
-        };
-
-        let mismatches = compare(GuestMode::X86_64, &left, &right, 0, 0, 0);
-        assert!(mismatches.is_empty());
+        for bit in 0..6 {
+            let right = TestResponse {
+                mxcsr: left.mxcsr | (1 << bit),
+                ..TestResponse::default()
+            };
+            let mismatches = compare(GuestMode::X86_64, &left, &right, 0, 0, 0);
+            assert!(matches!(mismatches.as_slice(), [Mismatch::Mxcsr { .. }]));
+        }
     }
 
     #[test]

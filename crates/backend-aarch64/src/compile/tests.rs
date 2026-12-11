@@ -1275,7 +1275,7 @@ fn performance_x87_omits_pending_exception_delivery() {
 }
 
 #[test]
-fn performance_x87_forwards_arithmetic_without_status_transactions() {
+fn performance_x87_forwards_arithmetic_and_preserves_simd_status() {
     let compile_performance = |bytes| {
         compile_with(
             bytes,
@@ -1329,7 +1329,8 @@ fn performance_x87_forwards_arithmetic_without_status_transactions() {
     };
     assert_eq!(
         arithmetic.code_words().iter().filter(fpsr_access).count(),
-        0
+        4,
+        "each x87 operation saves and restores the pending SIMD flags"
     );
     assert_eq!(
         exact_arithmetic
@@ -2280,6 +2281,21 @@ fn fixed_vector_rounding_does_not_rewrite_fpcr() {
     };
 
     assert!(!output.code_words().iter().any(fpcr_access));
+}
+
+#[test]
+fn packed_fma_chain_fits_with_software_denormal_checks() {
+    let bytes = [0xc4, 0xe2, 0x71, 0x98, 0xc2].repeat(96); // vfmadd132ps xmm0,xmm1,xmm2
+    let output = compile_with(
+        &bytes,
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: 96,
+            block_limit: 1,
+        }),
+        HostFeatures::AVX | HostFeatures::FMA3,
+        TranslationOptions::default(),
+    );
+    assert_eq!(output.instruction_count, 96);
 }
 
 #[test]

@@ -469,6 +469,7 @@ pub(super) fn emit_instruction<B: StateBindings>(
             ReadState() -> (value) { ctx.read_state(bindings, value) }
             WriteState(value) -> () { ctx.write_state(bindings, value) }
             SetFpMode(mxcsr) -> () { ctx.set_fp_mode(mxcsr) }
+            MergeFpStatus(mxcsr) -> (value) { ctx.merge_fp_status(mxcsr, value) }
             ReadTimestamp() -> (value) { ctx.read_timestamp(value) }
             ReadXcr0() -> (value) { ctx.read_xcr0(bindings, value) }
             ReadRandom() -> (value, success) { ctx.read_random(bindings, value, success) }

@@ -65,6 +65,29 @@ impl LowerCtx<'_, '_, '_> {
         Ok(())
     }
 
+    pub(super) fn merge_fp_status(
+        &mut self,
+        mxcsr: ValueId,
+        result: ValueId,
+    ) -> Result<(), CompileError> {
+        if !self.needed(result) {
+            return Ok(());
+        }
+        let input = self.input(mxcsr, Width::W32)?;
+        let (dst, spill) = self.output(result)?;
+        let fpsr = self.scratch.take()?;
+        let flags = self.scratch.take()?;
+        jit!(self.writer(); mrs X(fpsr.index()), S3_3_C4_C4_1)?;
+        crate::emit_mxcsr(
+            self.writer(),
+            input.index(),
+            fpsr.index(),
+            flags.index(),
+            dst.index(),
+        )?;
+        self.finish(dst, spill)
+    }
+
     pub(super) fn trap_if(&mut self, condition: ValueId) -> Result<(), CompileError> {
         let kind =
             TrapKind::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;

@@ -1019,6 +1019,10 @@ impl MachineState for SignalMachineState {
         read_pstate_from_ucontext(self.ucontext)
     }
 
+    fn fpsr(&self) -> Option<u32> {
+        Some(self.fpsimd?.fpsr)
+    }
+
     fn stack_pointer(&self) -> Option<u64> {
         read_sp_from_ucontext(self.ucontext)
     }

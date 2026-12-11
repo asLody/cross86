@@ -324,6 +324,43 @@ impl RandomFallbackBinding {
     }
 }
 
+/// Convert FPSR to the six x86 exception bits, consuming the input register.
+/// IOC stays at bit 0, IDC moves from bit 7 to bit 1, and DZC through IXC
+/// move up one bit. The SIMD saturation flag is unrelated to FP exceptions.
+pub(crate) fn emit_x86_fp_status(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    fpsr: u8,
+    flags: u8,
+) -> Result<(), AssembleError> {
+    debug_assert_ne!(fpsr, flags);
+    aarch64_asm::jit!(writer;
+        ubfx W(flags), W(fpsr), #7, #1;
+        lsl W(flags), W(flags), #1;
+        bfi W(flags), W(fpsr), #0, #1;
+        ubfx W(fpsr), W(fpsr), #1, #4;
+        orr W(flags), W(flags), W(fpsr), lsl #2
+    )
+}
+
+/// Merge pending exceptions without clearing previously loaded status. DAZ
+/// suppresses new denormal exceptions, including those from host FZ mode.
+pub fn emit_mxcsr(
+    writer: &mut aarch64_asm::CodeWriter<'_>,
+    mxcsr: u8,
+    fpsr: u8,
+    flags: u8,
+    dst: u8,
+) -> Result<(), AssembleError> {
+    debug_assert_ne!(mxcsr, fpsr);
+    debug_assert_ne!(mxcsr, flags);
+    emit_x86_fp_status(writer, fpsr, flags)?;
+    aarch64_asm::jit!(writer;
+        ubfx W(fpsr), W(mxcsr), #6, #1;
+        bic W(flags), W(flags), W(fpsr), lsl #1;
+        orr W(dst), W(mxcsr), W(flags)
+    )
+}
+
 pub fn emit_preserving_call_stub(
     writer: &mut aarch64_asm::CodeWriter<'_>,
     clobbers: CallClobbers,
@@ -1204,7 +1241,7 @@ pub fn compile_with<B: StateBindings>(
 ) -> Result<CompiledCode, CompileError> {
     let config = config.bind_state(bindings, true)?;
     let started = read_counter(config.timer);
-    let layout = Layout::new(superblock, config.call_clobbers(), pool)?;
+    let layout = Layout::new(superblock, config.call_clobbers(), config.features, pool)?;
     let scheduled_at = read_counter(config.timer);
     let mut allocation = Allocation::for_superblock(superblock, &layout, bindings, config, pool)?;
     let allocated_at = read_counter(config.timer);

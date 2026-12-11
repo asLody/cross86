@@ -3270,6 +3270,10 @@ aarch64_ir_macros::define_ops! {
     #[faultable]
     SetFpMode(mxcsr: I32) -> ();
 
+    // Sticky SIMD exceptions raised since entering guest code or loading MXCSR.
+    #[state]
+    MergeFpStatus(mxcsr: I32) -> (value: I32);
+
     // Guest-visible timestamp derived from the host architectural counter.
     // This is stateful because consecutive reads must remain distinct.
     #[state]

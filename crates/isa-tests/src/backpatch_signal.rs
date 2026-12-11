@@ -208,6 +208,10 @@ mod imp {
             platform::read_pstate(self.ucontext)
         }
 
+        fn fpsr(&self) -> Option<u32> {
+            platform::read_fpsr(self.ucontext)
+        }
+
         fn stack_pointer(&self) -> Option<u64> {
             platform::read_sp(self.ucontext)
         }
@@ -388,8 +392,17 @@ mod imp {
             Some(context.machine.pstate)
         }
 
+        pub fn read_fpsr(context: *mut libc::ucontext_t) -> Option<u32> {
+            let context = unsafe { context.cast::<UContext>().as_ref()? };
+            Some(fpsimd(context)?.fpsr)
+        }
+
         pub fn read_vector(context: *mut libc::ucontext_t, index: usize) -> Option<[u8; 16]> {
             let context = unsafe { context.cast::<UContext>().as_ref()? };
+            fpsimd(context)?.vectors.get(index).copied()
+        }
+
+        fn fpsimd(context: &UContext) -> Option<&FpsimdContext> {
             let bytes = &context.machine.reserved.0;
             let mut offset = 0;
             while offset + size_of::<ContextHeader>() <= bytes.len() {
@@ -400,8 +413,7 @@ mod imp {
                 if header.magic == FPSIMD_MAGIC
                     && header.size as usize >= size_of::<FpsimdContext>()
                 {
-                    let fpsimd = unsafe { &*bytes.as_ptr().add(offset).cast::<FpsimdContext>() };
-                    return fpsimd.vectors.get(index).copied();
+                    return Some(unsafe { &*bytes.as_ptr().add(offset).cast::<FpsimdContext>() });
                 }
                 offset = offset.checked_add(header.size as usize)?;
             }
