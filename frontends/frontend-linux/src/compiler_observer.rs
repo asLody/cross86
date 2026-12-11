@@ -385,7 +385,7 @@ impl CompilerObserver {
         let output = record.output;
         let _ = writeln!(
             text,
-            "@@ cross86-compile rip={:#018x} guest_start={:#018x} guest_end={:#018x} instructions={} blocks={} entrypoints={} body_word={} epilogue_byte={}",
+            "@@ cross86-compile rip={:#018x} guest_start={:#018x} guest_end={:#018x} instructions={} blocks={} entrypoints={} body_word={} epilogue_byte={} context={:#x}",
             record.request.guest_rip,
             output.guest_start,
             output.guest_end,
@@ -394,6 +394,7 @@ impl CompilerObserver {
             output.entrypoints().len(),
             output.body_word_offset(),
             output.epilogue_offset(),
+            record.context.value(),
         );
         if let Some(region) = self.process.regions().into_iter().find(|region| {
             region.guest_start <= record.request.guest_rip

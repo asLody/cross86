@@ -20,3 +20,25 @@ run_guest split
 run_guest alarm -DOFFSET=0
 run_guest alarm -DOFFSET=12
 run_guest clone3
+
+# Compile the loop and its exit separately to observe the context after sigreturn.
+for adaptive in 0 1; do
+    CROSS86_USE_HARDWARE_TSO=0 CROSS86_TSO_MODE=AcqRel CROSS86_ADAPTIVE_TSO=$adaptive \
+        CROSS86_BLOCK_LIMIT=1 CROSS86_DUMP_COMPILES=1 \
+        run_guest alarm -DSHARE 2>"$work/trace"
+    awk -v adaptive="$adaptive" '
+        /^@@ cross86-compile / {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^context=/) {
+                    if (count++ == 0) first = $i
+                    last = $i
+                }
+            }
+        }
+        END { exit !(count >= 2 && (first != last) == adaptive) }
+    ' "$work/trace" || {
+        echo "unexpected translation context after sigreturn (adaptive=$adaptive)" >&2
+        grep "^@@ cross86-compile " "$work/trace" >&2
+        exit 1
+    }
+done
