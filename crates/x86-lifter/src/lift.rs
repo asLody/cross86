@@ -141,9 +141,21 @@ pub fn lift_pooled_timed(
     let mut entry_ymm_zero = pool.take_shorts();
     entry_ymm_zero.resize(blocks.len(), 0);
     let mut entry_stack_derived = pool.take_shorts();
-    entry_stack_derived.resize(blocks.len(), 1_u16 << 4);
-    if options.relax_stack_memory && blocks.len() > 1 {
-        compute_entry_stack_derived(mode, blocks, cfg.flows(), primary_index, &mut entry_stack_derived);
+    // Only acquire/release operands consult the stack origin of their base.
+    if options.relax_stack_memory
+        && blocks.len() > 1
+        && (options.memory_order == MemoryOrder::AcqRel
+            || blocks.iter().any(DecodedBlock::has_acq_rel))
+    {
+        entry_stack_derived.resize(blocks.len(), u16::MAX);
+        compute_entry_stack_derived(
+            mode,
+            blocks,
+            cfg.flows(),
+            primary_index,
+            &mut entry_stack_derived,
+            pool,
+        );
     }
 
     let mut builder = SuperBlockBuilder::pooled(mode, instruction_count, Some(pool))?;
@@ -194,7 +206,9 @@ pub fn lift_pooled_timed(
             state.reset(flags);
         }
         state.seed_ymm_high_zeros(entry_ymm_zero[block_index]);
-        state.seed_stack_derived(entry_stack_derived[block_index]);
+        if let Some(&mask) = entry_stack_derived.get(block_index) {
+            state.seed_stack_derived(mask);
+        }
         let mut guard_blocks = alloc::vec::Vec::new();
         if let Some(expect_extended) = options.x87_precision_guard {
             for instruction in &instructions[..body_len] {
@@ -730,52 +744,48 @@ fn compute_entry_stack_derived(
     flows: &[Flow],
     primary_index: usize,
     entry_stack_derived: &mut [u16],
+    pool: &BufferPool,
 ) {
     const RSP_ONLY: u16 = 1_u16 << 4;
-    let block_count = blocks.len();
-    for index in 0..block_count {
-        entry_stack_derived[index] =
-            if index == primary_index || blocks[index].is_entrypoint() {
-                RSP_ONLY
-            } else {
-                u16::MAX
-            };
+    let mut pending = pool.take_flags();
+    pending.reserve(blocks.len());
+    for (index, block) in blocks.iter().enumerate() {
+        let entry = index == primary_index || block.is_entrypoint();
+        if entry {
+            entry_stack_derived[index] = RSP_ONLY;
+        }
+        pending.push(entry);
     }
 
-    let mut changed = true;
-    let mut iterations = 0;
-    while changed && iterations < 16 {
-        changed = false;
-        iterations += 1;
-        for block_index in 0..block_count {
-            let input_mask = entry_stack_derived[block_index];
-            if input_mask == u16::MAX {
+    for _ in 0..16 {
+        let mut repeat = false;
+        for (block_index, &block) in blocks.iter().enumerate() {
+            if !core::mem::take(&mut pending[block_index]) {
                 continue;
             }
-            let block = blocks[block_index];
-            let mut out_mask = transfer_instructions_stack_derived(
-                mode,
-                block.instructions(),
-                input_mask,
-            );
-            if let Some(inlined) = block.inlined_call() {
-                out_mask = transfer_instructions_stack_derived(
-                    mode,
-                    inlined.instructions(),
-                    out_mask,
-                );
-            }
+            let input_mask = entry_stack_derived[block_index];
+            let mut output = None;
             let mut propagate = |target: Target| {
                 let Target::Block(target) = target else {
                     return;
                 };
-                if blocks[target].is_entrypoint() {
+                // Intersection cannot remove RSP or add another register.
+                if entry_stack_derived[target] == RSP_ONLY {
                     return;
                 }
+                let out_mask = *output.get_or_insert_with(|| {
+                    let mask =
+                        transfer_instructions_stack_derived(mode, block.instructions(), input_mask);
+                    block.inlined_call().map_or(mask, |call| {
+                        transfer_instructions_stack_derived(mode, call.instructions(), mask)
+                    })
+                });
                 let updated = (entry_stack_derived[target] & out_mask) | RSP_ONLY;
                 if updated != entry_stack_derived[target] {
                     entry_stack_derived[target] = updated;
-                    changed = true;
+                    pending[target] = true;
+                    // Forward edges will be visited later in this pass.
+                    repeat |= target <= block_index;
                 }
             };
             match flows[block_index] {
@@ -790,7 +800,11 @@ fn compute_entry_stack_derived(
                 Flow::Jump { .. } => {}
             }
         }
+        if !repeat {
+            break;
+        }
     }
+    pool.give_flags(pending);
 
     for slot in entry_stack_derived.iter_mut() {
         if *slot == u16::MAX {
@@ -1403,7 +1417,9 @@ mod tests {
     use aarch64_ir::{GuestMode, MemoryOperand, MemoryOrder, Opcode};
     use iced_x86::{Decoder, DecoderOptions};
 
-    use super::{BlockEntry, DecodedBlock, LiftError, LiftOptions, SoftwareInterruptAbi, lift};
+    use super::{
+        BlockEntry, DecodedBlock, InlinedCall, LiftError, LiftOptions, SoftwareInterruptAbi, lift,
+    };
 
     fn options() -> LiftOptions {
         LiftOptions {
@@ -1456,6 +1472,56 @@ mod tests {
 
         assert_eq!(memory_order(&ir, Opcode::LoadMem), MemoryOrder::Relaxed);
         assert_eq!(memory_order(&ir, Opcode::StoreMem), MemoryOrder::AcqRel);
+    }
+
+    #[test]
+    fn stack_analysis_includes_inlined_memory_orders() {
+        let instructions =
+            [Decoder::with_ip(64, &[0x8b, 0x03], 0x1000, DecoderOptions::AMD).decode()];
+        let block = DecodedBlock::new(&instructions, BlockEntry::Primary);
+        assert!(!block.has_acq_rel());
+        let ordered = [MemoryOrder::AcqRel];
+        let call = InlinedCall::new(&instructions, &ordered);
+        assert!(block.with_inlined_call(Some(&call)).has_acq_rel());
+        assert!(
+            DecodedBlock::with_memory_orders(&instructions, &ordered, BlockEntry::Internal)
+                .has_acq_rel()
+        );
+    }
+
+    #[test]
+    fn stack_bases_are_rechecked_after_a_loop_changes_the_input() {
+        let mut bytes = [
+            0x48, 0x89, 0xe5, // mov rbp,rsp
+            0x48, 0x89, 0xe9, // mov rcx,rbp
+            0x48, 0x89, 0xf5, // mov rbp,rsi
+            0x75, 0xf8, // jne 0x1003 or a two-byte nop
+            0x8b, 0x41, 0x08, // mov eax,[rcx+8]
+        ];
+        let mut options = options();
+        options.memory_order = MemoryOrder::AcqRel;
+        options.relax_stack_memory = true;
+        for (tail, order) in [
+            ([0x66, 0x90], MemoryOrder::Relaxed),
+            ([0x75, 0xf8], MemoryOrder::AcqRel),
+        ] {
+            bytes[9..11].copy_from_slice(&tail);
+            let instructions: Vec<_> = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD)
+                .into_iter()
+                .collect();
+            let blocks = [
+                DecodedBlock::new(&instructions[..1], BlockEntry::Primary),
+                DecodedBlock::new(&instructions[1..4], BlockEntry::Internal),
+                DecodedBlock::new(&instructions[4..], BlockEntry::Internal),
+            ];
+            let ir = lift(GuestMode::X86_64, options, &blocks).expect("lift");
+            assert_eq!(
+                memory_order(&ir, Opcode::LoadMem),
+                order,
+                "{}",
+                ir.display()
+            );
+        }
     }
 
     #[test]

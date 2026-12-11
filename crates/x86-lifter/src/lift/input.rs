@@ -105,6 +105,13 @@ impl<'a> DecodedBlock<'a> {
         self.memory_orders.get(index).copied().unwrap_or(fallback)
     }
 
+    pub(super) fn has_acq_rel(&self) -> bool {
+        self.memory_orders.contains(&MemoryOrder::AcqRel)
+            || self
+                .inlined_call
+                .is_some_and(|call| call.memory_orders.contains(&MemoryOrder::AcqRel))
+    }
+
     #[must_use]
     pub const fn is_entrypoint(self) -> bool {
         self.entry.is_entrypoint()
