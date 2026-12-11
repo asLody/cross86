@@ -20,7 +20,41 @@ struct ForwardSlot {
 const MAX_SLOTS: usize = 8;
 
 pub(super) fn forward(superblock: &mut SuperBlock) {
-    let block_count = superblock.blocks().count();
+    if superblock.memory.is_empty() {
+        return;
+    }
+    let mut order = None;
+    for index in 0..superblock.blocks.len() {
+        if let Some(block) = BlockId::from_index(index) {
+            forward_block(superblock, block, &mut order);
+        }
+    }
+}
+
+// Only a matching release store and acquire load need to know whether
+// a later relaxed store could lose its ordering. Forwarding removes
+// loads only, so the store analysis remains valid throughout this pass.
+struct RelaxedStores {
+    last: Vec<Option<usize>>,
+    reachable: Vec<bool>,
+}
+
+impl RelaxedStores {
+    fn allows(&self, superblock: &SuperBlock, block: BlockId, index: usize) -> bool {
+        self.last[block.index()].is_none_or(|last| last < index)
+            && !superblock
+                .block(block)
+                .and_then(|b| b.terminator())
+                .is_some_and(|term| {
+                    term.kind()
+                        .edges()
+                        .any(|edge| self.reachable[edge.block().index()])
+                })
+    }
+}
+
+fn relaxed_stores(superblock: &SuperBlock) -> RelaxedStores {
+    let block_count = superblock.blocks.len();
     let mut last_relaxed: Vec<Option<usize>> = Vec::with_capacity(block_count);
     let mut reaches_relaxed = vec![false; block_count];
     for block_index in 0..block_count {
@@ -31,7 +65,7 @@ pub(super) fn forward(superblock: &mut SuperBlock) {
     }
     loop {
         let mut changed = false;
-        for block_index in 0..block_count {
+        for block_index in (0..block_count).rev() {
             if reaches_relaxed[block_index] {
                 continue;
             }
@@ -54,20 +88,9 @@ pub(super) fn forward(superblock: &mut SuperBlock) {
             break;
         }
     }
-    for block_index in 0..block_count {
-        let Some(block) = BlockId::from_index(block_index) else {
-            continue;
-        };
-        let succ_reaches_relaxed = superblock
-            .block(block)
-            .and_then(|b| b.terminator())
-            .is_some_and(|terminator| {
-                terminator
-                    .kind()
-                    .edges()
-                    .any(|edge| reaches_relaxed[edge.block().index()])
-            });
-        forward_block(superblock, block, last_relaxed[block_index], succ_reaches_relaxed);
+    RelaxedStores {
+        last: last_relaxed,
+        reachable: reaches_relaxed,
     }
 }
 
@@ -137,23 +160,19 @@ fn invalidate_all_slots(slots: &mut [Option<ForwardSlot>; MAX_SLOTS]) {
 fn can_forward(
     entry: ForwardSlot,
     load_order: MemoryOrder,
-    allow_acqrel_store_to_load: bool,
+    allow_acqrel_store_to_load: impl FnOnce() -> bool,
 ) -> bool {
     match load_order {
         MemoryOrder::Relaxed => matches!(entry.order, MemoryOrder::Relaxed | MemoryOrder::AcqRel),
         MemoryOrder::AcqRel => {
-            entry.order == MemoryOrder::AcqRel && (!entry.from_store || allow_acqrel_store_to_load)
+            entry.order == MemoryOrder::AcqRel
+                && (!entry.from_store || allow_acqrel_store_to_load())
         }
         MemoryOrder::Barriered => false,
     }
 }
 
-fn forward_block(
-    superblock: &mut SuperBlock,
-    block: BlockId,
-    last_relaxed_store: Option<usize>,
-    succ_reaches_relaxed: bool,
-) {
+fn forward_block(superblock: &mut SuperBlock, block: BlockId, order: &mut Option<RelaxedStores>) {
     let Some(range) = superblock.block_instruction_range(block) else {
         return;
     };
@@ -161,8 +180,6 @@ fn forward_block(
     let mut cursor = 0_usize;
 
     for index in range {
-        let allow_acqrel_store_to_load =
-            !succ_reaches_relaxed && last_relaxed_store.is_none_or(|last| last < index);
         let Some(inst) = InstId::from_index(index) else {
             continue;
         };
@@ -301,7 +318,11 @@ fn forward_block(
                         && entry.offset == offset
                         && entry.size == size
                         && entry.ty == ty
-                        && can_forward(**entry, access.order(), allow_acqrel_store_to_load)
+                        && can_forward(**entry, access.order(), || {
+                            order
+                                .get_or_insert_with(|| relaxed_stores(superblock))
+                                .allows(superblock, block, index)
+                        })
                 }) {
                     let replacement = hit.value;
                     superblock.remove_instruction(inst);
