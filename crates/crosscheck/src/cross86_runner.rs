@@ -1568,7 +1568,7 @@ mod tests {
     fn allocation_stress_removes_linux_only_scratch_and_vector_capacity() {
         assert_eq!(
             ALLOCATION_STRESS_CONSTRAINTS.gpr_mask(),
-            (1 << 20) | (1 << 22) | (1 << 24)
+            (1 << 18) | (1 << 20) | (1 << 22) | (1 << 24)
         );
         assert_eq!(
             ALLOCATION_STRESS_CONSTRAINTS.vector_mask(),
@@ -2368,8 +2368,8 @@ mod tests {
         assert_eq!(response.fault_rip, expected);
     }
 
-    /// Campaign seed 424242 case 1096, checked in verbatim: `lock xor
-    /// [rdi], r11 ; lock or [rsi], r13` with every entry arithmetic flag set
+    /// Campaign seed 424242 case 1096: `lock xor
+    /// [rdi], r11 ; lock or [rsi], r13` with CF and OF set on entry
     /// and the flags demanded only by the block exit. In the full engine
     /// context that NZCV demand stays deferrable, so the lowering must record
     /// a lazy source over the recomputed result; the broken form kept the

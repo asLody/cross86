@@ -21057,28 +21057,35 @@ mod tests {
 
     #[test]
     fn lock_memory_template_prefixes_cover_allocator_atomic_codes() {
-        for code in [
-            Code::Cmpxchg_rm64_r64,
-            Code::Cmpxchg_rm32_r32,
-            Code::Cmpxchg_rm16_r16,
-            Code::Cmpxchg_rm8_r8,
-            Code::Xadd_rm64_r64,
-            Code::Xadd_rm32_r32,
-            Code::Xadd_rm16_r16,
-            Code::Xadd_rm8_r8,
-        ] {
-            assert_eq!(
-                required_template_prefix_forms(code),
-                LOCK_MEMORY_TEMPLATE_PREFIX_FORMS
-            );
-            assert!(can_generate_template_prefix_form(
-                GuestMode::X86_64,
-                true,
-                X86Features::all_known(),
-                code,
-                TemplatePrefixForm::LockMemory,
-            ));
-        }
+        std::thread::Builder::new()
+            .stack_size(GENERATOR_TEST_STACK_SIZE)
+            .spawn(|| {
+                for code in [
+                    Code::Cmpxchg_rm64_r64,
+                    Code::Cmpxchg_rm32_r32,
+                    Code::Cmpxchg_rm16_r16,
+                    Code::Cmpxchg_rm8_r8,
+                    Code::Xadd_rm64_r64,
+                    Code::Xadd_rm32_r32,
+                    Code::Xadd_rm16_r16,
+                    Code::Xadd_rm8_r8,
+                ] {
+                    assert_eq!(
+                        required_template_prefix_forms(code),
+                        LOCK_MEMORY_TEMPLATE_PREFIX_FORMS
+                    );
+                    assert!(can_generate_template_prefix_form(
+                        GuestMode::X86_64,
+                        true,
+                        X86Features::all_known(),
+                        code,
+                        TemplatePrefixForm::LockMemory,
+                    ));
+                }
+            })
+            .unwrap_or_else(|err| panic!("generator thread failed: {err}"))
+            .join()
+            .unwrap_or_else(|err| std::panic::resume_unwind(err));
     }
 
     #[test]
