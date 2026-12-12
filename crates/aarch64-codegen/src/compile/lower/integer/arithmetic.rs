@@ -406,21 +406,29 @@ impl LowerCtx<'_, '_, '_> {
         let ty = self.value_type(result)?;
         let width = width(ty)?;
         let (dst, spill) = self.output(result)?;
-        let base = self.input(base, width)?;
+        let src = self.input(base, width)?;
         let offset = self.aux() as i64;
         if offset == 0 {
-            emit_move(self.writer(), width, dst, base)?;
+            // Canceling offsets still write the W register and clear its upper half.
+            if ty == Type::I32
+                && dst == src
+                && !super::has_zero_upper(self.emitter.superblock, base)?
+            {
+                jit!(self.writer(); mov W(dst.index()), W(src.index()))?;
+            } else {
+                emit_move(self.writer(), width, dst, src)?;
+            }
         } else if let Some((op, offset)) = AluOp::Add.select_immediate(width, offset) {
             emit_binary(
                 self.writer(),
                 op,
                 width,
                 dst,
-                base,
+                src,
                 Operand::Immediate(offset),
             )?;
         } else {
-            let constant = if dst == base {
+            let constant = if dst == src {
                 self.scratch.take()?
             } else {
                 dst
@@ -431,7 +439,7 @@ impl LowerCtx<'_, '_, '_> {
                 AluOp::Add,
                 width,
                 dst,
-                base,
+                src,
                 Operand::Register(constant),
             )?;
         }
