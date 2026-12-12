@@ -1387,7 +1387,7 @@ mod tests {
     use runtime::fault::TrapVector;
     use runtime::frontend::GuestMode;
 
-    fn live_wide_hazard_request(program: &[u8]) -> TestRequest {
+    fn register_pressure_request(program: &[u8]) -> TestRequest {
         let mem_base = crate::generate::TEST_MEM_BASE_X64;
         let mut request = TestRequest {
             guest_mode: GuestMode::X86_64,
@@ -1412,12 +1412,44 @@ mod tests {
     }
 
     #[test]
+    fn constrained_variable_shift_preserves_memory_and_flags() {
+        let _guard = cross86_test_guard();
+        let runner = Cross86Runner::new_with_options(
+            GuestMode::X86_64,
+            Cross86RunnerOptions {
+                register_constraints: ALLOCATION_STRESS_CONSTRAINTS,
+                ..Cross86RunnerOptions::default()
+            },
+        )
+        .unwrap_or_else(|err| panic!("constrained runner failed: {err:?}"));
+        let mut request = register_pressure_request(&[0x66, 0xd3, 0x23]); // shl word [rbx], cl
+        request.rflags = 0xad7;
+        request.mem_init[0x200..0x204].copy_from_slice(&[1, 0x80, 0x55, 0xaa]);
+        for count in [0, 1, 32] {
+            request.gpr[1] = count;
+            let response = runner
+                .run(&request)
+                .unwrap_or_else(|err| panic!("shift by {count} failed: {err:?}"));
+            assert!(!response.faulted);
+            let bytes = &response.mem_out[0x200..0x204];
+            if count == 1 {
+                assert_eq!(bytes, &[2, 0, 0x55, 0xaa]);
+                // AF is undefined after a nonzero shift.
+                assert_eq!(response.rflags & 0x8c5, 0x801);
+            } else {
+                assert_eq!(bytes, &request.mem_init[0x200..0x204]);
+                assert_eq!(response.rflags & 0x8d5, request.rflags & 0x8d5);
+            }
+        }
+    }
+
+    #[test]
     fn constrained_live_wide_and_store_preserves_high_bits() {
         let _guard = cross86_test_guard();
         let rax = 0x1111_2222_3333_4444;
         let rcx = 0xaaaa_bbbb_cccc_dddd;
         let expected = rax & rcx;
-        let request = live_wide_hazard_request(&[
+        let request = register_pressure_request(&[
             0x48, 0x23, 0xc8, // and rcx, rax
             0x48, 0x89, 0x0b, // mov [rbx], rcx
         ]);
@@ -1467,7 +1499,7 @@ mod tests {
             (&[0x48, 0x03, 0xc8, 0x48, 0x89, 0x0b][..], "add+store"),
             (&[0x48, 0x23, 0xc8, 0x48, 0x03, 0xd1][..], "and+add"),
         ] {
-            let request = live_wide_hazard_request(program);
+            let request = register_pressure_request(program);
             let normal = default
                 .run(&request)
                 .unwrap_or_else(|error| panic!("{label}: default execution failed: {error}"));

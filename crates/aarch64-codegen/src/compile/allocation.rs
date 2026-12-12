@@ -122,7 +122,7 @@ impl AllocatedOperand {
     const LATE: u32 = 1 << 24;
     const REGISTER_SHIFT: u32 = 25;
     const REGISTER_MASK: u32 = 0x7f << Self::REGISTER_SHIFT;
-    const IMMEDIATE: u32 = 65;
+    const NO_REGISTER: u32 = 65;
 
     fn pending(value: ValueId, role: OperandRole) -> Self {
         let value = value.raw().get();
@@ -175,7 +175,7 @@ impl AllocatedOperand {
 
     fn assign(&mut self, register: PhysicalRegister) {
         let encoded = if register == PhysicalRegister::NONE {
-            Self::IMMEDIATE
+            Self::NO_REGISTER
         } else {
             u32::from(register.0)
         };
@@ -186,7 +186,7 @@ impl AllocatedOperand {
         let encoded = (self.0 & Self::REGISTER_MASK) >> Self::REGISTER_SHIFT;
         match encoded {
             0 => None,
-            Self::IMMEDIATE => Some(PhysicalRegister::NONE),
+            Self::NO_REGISTER => Some(PhysicalRegister::NONE),
             _ => Some(PhysicalRegister(encoded as u8)),
         }
     }
@@ -549,11 +549,8 @@ impl Allocation {
         self.allocated_operands
             .get(start..end)?
             .iter()
-            .position(|&input| input.value() == value)
-            .and_then(|index| self.allocated_operands.get(start + index))
-            .copied()
-            .and_then(AllocatedOperand::register)
-            .and_then(PhysicalRegister::get)
+            .find(|input| input.value() == value)
+            .and_then(|&input| self.operand_location(input))
     }
 
     #[inline]
@@ -570,16 +567,15 @@ impl Allocation {
         if let Some(&operand) = allocated.get(hint)
             && operand.value() == value
         {
-            return Some((self.operand_location(representatives, operand), hint + 1));
+            return Some((self.operand_location(operand), hint + 1));
         }
-        self.input_location_slow(representatives, allocated, value, hint)
+        self.input_location_slow(allocated, value, hint)
     }
 
     #[cold]
     #[inline(never)]
     fn input_location_slow(
         &self,
-        representatives: &[ValueId],
         allocated: &[AllocatedOperand],
         value: ValueId,
         hint: usize,
@@ -589,27 +585,21 @@ impl Allocation {
             .position(|operand| operand.value() == value)?;
         let operand = allocated[index];
         let next_hint = if index >= hint { index + 1 } else { hint };
-        Some((self.operand_location(representatives, operand), next_hint))
+        Some((self.operand_location(operand), next_hint))
     }
 
-    fn operand_location(
-        &self,
-        representatives: &[ValueId],
-        operand: AllocatedOperand,
-    ) -> Option<Location> {
-        operand
-            .register()
-            .and_then(PhysicalRegister::get)
-            .or_else(|| {
-                operand.is_recovery().then(|| {
-                    let value = super::selection::representative(representatives, operand.value());
-                    self.spill_slots
-                        .get(value.index())
-                        .copied()
-                        .flatten()
-                        .map(Location::Spill)
-                })?
-            })
+    fn operand_location(&self, operand: AllocatedOperand) -> Option<Location> {
+        match operand.register()? {
+            // Selected inputs already refer to their storage values.
+            // Immediates are recreated on demand and never own a spill slot.
+            PhysicalRegister::NONE => self
+                .spill_slots
+                .get(operand.value().index())
+                .copied()
+                .flatten()
+                .map(Location::Spill),
+            register => register.get(),
+        }
     }
 
     pub(super) fn moves_before(
@@ -1257,7 +1247,7 @@ impl<'a> BlockAllocator<'a> {
                     let packed = current_locations[value.index()];
                     let register = if let Some(register) = packed.physical_register() {
                         register
-                    } else if (allocation.is_recovery() && packed.is_spill())
+                    } else if packed.is_spill()
                         || all_values
                             .get(value.index())
                             .is_some_and(|record| record.is_immediate())

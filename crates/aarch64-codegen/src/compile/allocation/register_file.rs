@@ -213,11 +213,9 @@ impl<C: AllocClass> RegisterFile<C> {
             self.spill_resident(state, resident, register, Some(inst))?;
             register
         } else {
-            return Err(CompileError::Allocation(AllocationError::InputPressure {
-                inst,
-                value,
-                recovery: false,
-            }));
+            // All candidates are still needed by this instruction. Leave
+            // the input in its spill slot for lowering to load into scratch.
+            return Ok(());
         };
         let destination = C::location(register);
         state.moves.push(AllocationMove {
