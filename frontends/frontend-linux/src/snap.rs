@@ -15,6 +15,10 @@ const TRACE_MAGIC: u64 = 0x4352_4f53_5338_3654;
 const TRACE_VERSION: u32 = 3;
 const TRACE_SLOT_COUNT: usize = 64;
 const TRACE_MAP_BYTES: usize = 64 * 1024;
+// Zero marks the end of the initialized prefix. A reaped child leaves a
+// reusable slot without hiding any later processes from lookup.
+const VACANT_PID: u32 = u32::MAX;
+const REAPING_PID: u32 = u32::MAX - 1;
 
 const STOP_NONE: u32 = 0;
 const STOP_SIGNAL: u32 = 1;
@@ -194,6 +198,15 @@ pub(crate) fn unregister_process(process: &LinuxProcess, pid: u64) {
     shared.clear_slot(slot);
 }
 
+pub(crate) fn reap_process(process: &LinuxProcess, pid: u64) {
+    let Some(shared) = process.trace_shared() else {
+        return;
+    };
+    if let Some(slot) = shared.find_slot(pid) {
+        shared.release_reaped(slot, pid);
+    }
+}
+
 pub(crate) fn enable_traceme(process: &LinuxProcess, pid: u64) {
     let Some(shared) = process.trace_shared() else {
         return;
@@ -301,7 +314,8 @@ pub(crate) fn write_maps(process: &LinuxProcess, pid: u64) {
 pub(crate) fn read_maps(process: &LinuxProcess, pid: u64) -> Option<Vec<u8>> {
     let shared = process.trace_shared()?;
     let slot = shared.find_slot(pid)?;
-    shared.read_maps(slot)
+    let maps = shared.read_maps(slot)?;
+    (slot.pid.load(Ordering::Acquire) == pid as u32).then_some(maps)
 }
 
 pub(crate) fn read_regs(process: &LinuxProcess, pid: u64) -> Option<X64UserRegs> {
@@ -374,7 +388,11 @@ pub(crate) fn take_wait_status(process: &LinuxProcess, pid: u64) -> Option<i32> 
     let shared = process.trace_shared()?;
     let slot = shared.find_slot(pid)?;
     let encoded = slot.last_wait_status.swap(0, Ordering::AcqRel);
-    (encoded != 0).then_some(encoded.wrapping_sub(1) as i32)
+    if encoded == 0 {
+        return None;
+    }
+    shared.release_reaped(slot, pid);
+    Some(encoded.wrapping_sub(1) as i32)
 }
 
 pub(crate) fn promote_interrupted_pause_exit(
@@ -737,45 +755,76 @@ impl TraceShared {
 
     fn claim_slot(&self, pid: u64) -> Option<&TraceSlot> {
         let pid = u32::try_from(pid).ok()?;
-        if let Some(slot) = self
-            .slots()
-            .iter()
-            .find(|slot| slot.pid.load(Ordering::Acquire) == pid)
-        {
-            return Some(slot);
+        if pid == 0 || pid > i32::MAX as u32 {
+            return None;
         }
-
-        for slot in self.slots() {
+        loop {
+            let mut free = None;
+            for slot in self.slots() {
+                let owner = slot.pid.load(Ordering::Acquire);
+                if owner == pid {
+                    return Some(slot);
+                }
+                if matches!(owner, 0 | VACANT_PID) && free.is_none() {
+                    free = Some((slot, owner));
+                }
+                if owner == 0 {
+                    break;
+                }
+            }
+            let (slot, owner) = free?;
             if slot
                 .pid
-                .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(owner, pid, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return Some(slot);
             }
         }
-
-        self.slots()
-            .iter()
-            .find(|slot| slot.pid.load(Ordering::Acquire) == pid)
     }
 
     fn find_slot(&self, pid: u64) -> Option<&TraceSlot> {
         let pid = u32::try_from(pid).ok()?;
-        self.slots()
-            .iter()
-            .find(|slot| slot.pid.load(Ordering::Acquire) == pid)
+        if pid == 0 || pid > i32::MAX as u32 {
+            return None;
+        }
+        for slot in self.slots() {
+            let owner = slot.pid.load(Ordering::Acquire);
+            if owner == 0 {
+                break;
+            }
+            if owner == pid {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn release_reaped(&self, slot: &TraceSlot, pid: u64) {
+        // A tracer may consume the host exit before the parent takes the
+        // saved status. Both readers must finish before the slot is reused.
+        if slot.traced.load(Ordering::Acquire) != 0
+            || slot.last_wait_status.load(Ordering::Acquire) != 0
+            || slot
+                .pid
+                .compare_exchange(pid as u32, REAPING_PID, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        self.clear_slot(slot);
+        slot.pid.store(VACANT_PID, Ordering::Release);
     }
 
     fn clear_slot(&self, slot: &TraceSlot) {
-        self.begin_write(slot);
+        // A terminated writer may have left the sequence odd.
+        slot.seq.fetch_or(1, Ordering::AcqRel);
         unsafe {
             let base = slot as *const TraceSlot as *mut TraceSlot;
             (*base).regs = X64UserRegs::default();
             (*base).siginfo = abi::GuestSigInfo::default();
-            (*base).maps_len.store(0, Ordering::Relaxed);
-            ptr::write_bytes((*base).maps.as_mut_ptr(), 0, TRACE_MAP_BYTES);
         }
+        Self::replace_maps(slot, &[]);
         slot.traced.store(0, Ordering::Relaxed);
         slot.resume_mode.store(RESUME_CONTINUE, Ordering::Relaxed);
         slot.stop_kind.store(STOP_NONE, Ordering::Relaxed);
@@ -825,17 +874,23 @@ impl TraceShared {
     }
 
     fn write_maps(&self, slot: &TraceSlot, bytes: &[u8]) {
-        let len = bytes.len().min(TRACE_MAP_BYTES);
         self.begin_write(slot);
+        Self::replace_maps(slot, bytes);
+        self.end_write(slot);
+    }
+
+    fn replace_maps(slot: &TraceSlot, bytes: &[u8]) {
+        let len = bytes.len().min(TRACE_MAP_BYTES);
+        let previous = (slot.maps_len.load(Ordering::Relaxed) as usize).min(TRACE_MAP_BYTES);
         unsafe {
             let base = slot as *const TraceSlot as *mut TraceSlot;
             ptr::copy_nonoverlapping(bytes.as_ptr(), (*base).maps.as_mut_ptr(), len);
-            if len < TRACE_MAP_BYTES {
-                ptr::write_bytes((*base).maps.as_mut_ptr().add(len), 0, TRACE_MAP_BYTES - len);
+            // Fresh pages are already zero. Erase only the old, now unused tail.
+            if len < previous {
+                ptr::write_bytes((*base).maps.as_mut_ptr().add(len), 0, previous - len);
             }
         }
         slot.maps_len.store(len as u32, Ordering::Relaxed);
-        self.end_write(slot);
     }
 
     fn read_maps(&self, slot: &TraceSlot) -> Option<Vec<u8>> {
@@ -956,6 +1011,51 @@ fn apply_regs_to_guest(guest: &mut GuestContext, regs: &X64UserRegs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reaped_slots_can_be_reused_without_hiding_later_processes() {
+        let shared = install(None).unwrap_or_else(|| panic!("create trace table"));
+        let first = shared.claim_slot(1).unwrap_or_else(|| panic!("first"));
+        let next = shared.claim_slot(2).unwrap_or_else(|| panic!("next"));
+        shared.write_maps(first, b"longer");
+        shared.write_maps(first, b"new");
+        assert_eq!(&first.maps[..6], b"new\0\0\0");
+        shared.write_maps(next, b"other");
+        shared.release_reaped(first, 1);
+        assert!(shared.find_slot(1).is_none());
+        assert!(shared.find_slot(0).is_none());
+        assert!(shared.find_slot(u64::from(VACANT_PID)).is_none());
+        assert!(core::ptr::eq(
+            shared.claim_slot(2).unwrap_or_else(|| panic!("next")),
+            next
+        ));
+        for pid in 3..(TRACE_SLOT_COUNT as u64 * 3) {
+            let slot = shared
+                .claim_slot(pid)
+                .unwrap_or_else(|| panic!("claim {pid}"));
+            assert!(core::ptr::eq(slot, first));
+            assert_eq!(slot.maps_len.load(Ordering::Relaxed), 0);
+            assert_eq!(&slot.maps[..6], &[0; 6]);
+            shared.release_reaped(slot, pid);
+        }
+        assert_eq!(shared.read_maps(next).as_deref(), Some(b"other".as_slice()));
+    }
+
+    #[test]
+    fn wait_status_keeps_the_slot_until_the_parent_consumes_it() {
+        let process = LinuxProcess::new(runtime::frontend::GuestMode::X86_64);
+        process.set_trace_shared(install(None));
+        register_process(&process, 42);
+        mark_attached(&process, 42);
+        reap_process(&process, 42);
+        assert!(is_traced(&process, 42));
+        stash_wait_status(&process, 42, 7 << 8);
+        mark_detached(&process, 42);
+        reap_process(&process, 42);
+        assert!(has_process(&process, 42));
+        assert_eq!(take_wait_status(&process, 42), Some(7 << 8));
+        assert!(!has_process(&process, 42));
+    }
 
     #[test]
     fn only_reuse_an_initialized_trace_table() {

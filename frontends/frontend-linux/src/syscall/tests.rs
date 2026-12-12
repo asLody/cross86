@@ -4187,6 +4187,21 @@ fn rt_sigprocmask_preserves_input_when_oldset_aliases_set() {
 }
 
 #[test]
+fn wait4_releases_a_child_even_without_a_status_pointer() {
+    let process = LinuxProcess::new(GuestMode::X86_64);
+    process.set_trace_shared(snap::install(None));
+    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+    let child = std::process::Command::new("/bin/true")
+        .spawn()
+        .unwrap_or_else(|err| panic!("child spawn failed: {err}"));
+    let pid = child.id();
+    snap::register_process(&process, u64::from(pid));
+    assert!(snap::has_process(&process, u64::from(pid)));
+    assert_eq!(dispatcher.handle_wait4(pid as i32, 0, 0, 0), Ok(pid as i32));
+    assert!(!snap::has_process(&process, u64::from(pid)));
+}
+
+#[test]
 fn x86_waitid_writes_compat_siginfo_pid() {
     const P_PID: u64 = 1;
     const WEXITED: u64 = 4;
@@ -4195,6 +4210,7 @@ fn x86_waitid_writes_compat_siginfo_pid() {
 
     let process = LinuxProcess::with_default_address_space(GuestMode::X86)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+    process.set_trace_shared(snap::install(None));
     let dispatcher = LinuxSyscallDispatcher::new(process.clone());
     let mut thread = process.new_thread();
     let mut guest = GuestContext::default();
@@ -4208,10 +4224,11 @@ fn x86_waitid_writes_compat_siginfo_pid() {
         )
         .unwrap_or_else(|err| panic!("siginfo map failed: {err}"));
 
-    let mut child = std::process::Command::new("/bin/true")
+    let child = std::process::Command::new("/bin/true")
         .spawn()
         .unwrap_or_else(|err| panic!("child spawn failed: {err}"));
     let child_pid = child.id();
+    snap::register_process(&process, u64::from(child_pid));
     let mut observed_pid = 0;
     for _ in 0..100 {
         guest.gpr[Gpr::Rax.index()] = X86Sysno::waitid.nr();
@@ -4235,10 +4252,18 @@ fn x86_waitid_writes_compat_siginfo_pid() {
         sleep(Duration::from_millis(1));
     }
 
-    child
-        .wait()
-        .unwrap_or_else(|err| panic!("child reap failed: {err}"));
     assert_eq!(observed_pid, child_pid);
+    assert!(snap::has_process(&process, u64::from(child_pid)));
+
+    guest.gpr[Gpr::Rax.index()] = X86Sysno::waitid.nr();
+    guest.gpr[Gpr::Rdx.index()] = 0;
+    guest.gpr[Gpr::Rsi.index()] = WEXITED;
+    assert_eq!(
+        dispatcher.dispatch_x86(&mut thread, &mut guest),
+        LinuxSyscallOutcome::Continue
+    );
+    assert_eq!(guest.gpr[Gpr::Rax.index()], 0);
+    assert!(!snap::has_process(&process, u64::from(child_pid)));
 }
 
 #[test]

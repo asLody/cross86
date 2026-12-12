@@ -1946,11 +1946,9 @@ impl LinuxSyscallDispatcher {
 
         hostcalls::waitid(idtype, id, host_info.as_mut_ptr(), options, rusage_ptr)?;
 
+        // SAFETY: waitid succeeded and the buffer was zeroed for WNOHANG.
+        let guest_info = self.waitid_result(unsafe { host_info.assume_init() }, options);
         if info_addr != 0 {
-            let guest_info = guest_siginfo_from_host(unsafe {
-                // SAFETY: waitid succeeded and filled siginfo_t.
-                host_info.assume_init()
-            });
             write_guest_pod(&self.process, info_addr, &GuestX86SigInfo::from(guest_info))?;
         }
         if rusage_addr != 0 {

@@ -1352,13 +1352,8 @@ impl LinuxSyscallDispatcher {
                     unsafe {
                         *status = rewritten_wait_status(&self.process, waited as u64, raw_status);
                     }
-                    if should_release_tracee_exit(
-                        &self.process,
-                        waiter_pid,
-                        waited as u64,
-                        raw_status,
-                    ) {
-                        snap::mark_detached(&self.process, waited as u64);
+                    if libc::WIFEXITED(raw_status) || libc::WIFSIGNALED(raw_status) {
+                        self.reap_child(waited as u64, waiter_pid);
                     }
                     return Ok(waited);
                 }
@@ -1379,14 +1374,34 @@ impl LinuxSyscallDispatcher {
             hostcalls::waitid(idtype, id, host_info.as_mut_ptr(), options, rusage)
         })?;
 
+        // SAFETY: waitid succeeded and the buffer was zeroed for WNOHANG.
+        let guest_info = self.waitid_result(unsafe { host_info.assume_init() }, options);
         if info_addr != 0 {
-            let guest_info = guest_siginfo_from_host(unsafe {
-                // SAFETY: waitid succeeded and filled siginfo_t.
-                host_info.assume_init()
-            });
             write_guest_pod(&self.process, info_addr, &guest_info)?;
         }
         Ok(0)
+    }
+
+    fn waitid_result(&self, info: libc::siginfo_t, options: i32) -> GuestSigInfo {
+        const WNOWAIT: i32 = 0x0100_0000;
+        const CLD_EXITED: u32 = 1;
+        const CLD_KILLED: u32 = 2;
+        const CLD_DUMPED: u32 = 3;
+        let guest = guest_siginfo_from_host(info);
+        if options & WNOWAIT == 0
+            && guest.si_signo == abi::SIGCHLD as u32
+            && matches!(guest.si_code, CLD_EXITED | CLD_KILLED | CLD_DUMPED)
+        {
+            self.reap_child(u64::from(guest.pad[0]), hostcalls::getpid());
+        }
+        guest
+    }
+
+    fn reap_child(&self, pid: u64, waiter: u64) {
+        if snap::tracer_pid(&self.process, pid) == Some(waiter) {
+            snap::mark_detached(&self.process, pid);
+        }
+        snap::reap_process(&self.process, pid);
     }
 
     fn handle_futex(
@@ -4068,15 +4083,5 @@ fn should_defer_wait_exit_status(
     status: i32,
 ) -> bool {
     should_hide_wait_status(process, waiter_pid, waited_pid)
-        && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
-}
-
-fn should_release_tracee_exit(
-    process: &LinuxProcess,
-    waiter_pid: u64,
-    waited_pid: u64,
-    status: i32,
-) -> bool {
-    snap::tracer_pid(process, waited_pid).is_some_and(|tracer_pid| tracer_pid == waiter_pid)
         && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
 }
