@@ -75,84 +75,8 @@ impl Layout {
         let mut machine_inputs = pool.take_machine_inputs();
         machine_inputs.reserve(superblock.instruction_count().saturating_mul(2));
         let mut lowering_word_overhead = 0_usize;
-        let mut load_idx_bloom = 0_u64;
-        let mut store_idx_bloom = 0_u64;
-        let mut mul_bloom = 0_u64;
-        let mut smul_bloom = 0_u64;
         let has_word_overhead = superblock.has_word_overhead();
         let has_signed_mul_rflags = superblock.has_signed_mul_rflags();
-        let uses_slice = uses.as_mut_slice();
-        let ranges_slice = machine_input_ranges.as_mut_slice();
-        for (inst_index, instruction) in superblock.instruction_slice().iter().enumerate() {
-            let opcode = instruction.opcode();
-            if is_tombstone(opcode) {
-                continue;
-            }
-            if software_denormal_checks
-                && opcode.properties().contains(OpProperties::FLOATING_POINT)
-            {
-                // Under register pressure a denormal check can expand to
-                // eight instructions per active lane, up to four per input.
-                lowering_word_overhead = lowering_word_overhead
-                    .saturating_add(32 * usize::from(instruction.operand_count()));
-            }
-            if has_word_overhead {
-                let overhead = super::lower::word_overhead(*instruction, call_clobbers);
-                if overhead != 0 {
-                    lowering_word_overhead = lowering_word_overhead.saturating_add(overhead);
-                }
-            }
-            match opcode {
-                Opcode::LoadMem => {
-                    if let Some(&operand) = superblock
-                        .instruction_operands(instruction)
-                        .and_then(|operands| operands.get(1))
-                    {
-                        load_idx_bloom |= 1_u64 << (operand.index() & 63);
-                    }
-                }
-                Opcode::StoreMem => {
-                    if let Some(&operand) = superblock
-                        .instruction_operands(instruction)
-                        .and_then(|operands| operands.get(2))
-                    {
-                        store_idx_bloom |= 1_u64 << (operand.index() & 63);
-                    }
-                }
-                Opcode::Mul if has_signed_mul_rflags => {
-                    if let Some([a, b, ..]) = superblock.instruction_operands(instruction) {
-                        mul_bloom |= (1_u64 << (a.index() & 63)) | (1_u64 << (b.index() & 63));
-                    }
-                }
-                Opcode::SignedMulRflags => {
-                    if let Some([a, b, ..]) = superblock.instruction_operands(instruction) {
-                        smul_bloom |= (1_u64 << (a.index() & 63)) | (1_u64 << (b.index() & 63));
-                    }
-                }
-                _ => {}
-            }
-            let props = opcode.properties();
-            if props.contains(OpProperties::PURE) && instruction.result_count() == 0 {
-                continue;
-            }
-            if instruction.operand_count() == 0 && !props.contains(OpProperties::MAY_FAULT) {
-                continue;
-            }
-            let inst = InstId::from_index(inst_index).ok_or(CompileError::CodeTooLarge)?;
-            let start = machine_inputs.len() as u32;
-            visit_machine_inputs(superblock, &representatives, inst, *instruction, |input| {
-                let slot = &mut uses_slice[input.value.index()];
-                *slot = slot.saturating_add(1);
-                machine_inputs.push(input);
-            })?;
-            let end = machine_inputs.len() as u32;
-            ranges_slice[inst_index] = (start, end);
-        }
-        if u32::try_from(machine_inputs.len()).is_err() {
-            return Err(CompileError::CodeTooLarge);
-        }
-        let mem_idx_bloom = load_idx_bloom & store_idx_bloom;
-        let mul_reused_bloom = mul_bloom & smul_bloom;
         let mut blocks = pool.take_blocks();
         blocks.reserve(block_count);
         blocks.extend(superblock.blocks().map(|(block, _)| block));
@@ -164,90 +88,137 @@ impl Layout {
         let mut pending_source_faults = pool.take_bytes();
         pending_source_faults.reserve(superblock.instruction_count());
         let all_values = superblock.value_slice();
-        let has_alias = superblock.has_alias();
+        // SSA inputs belong to the same block and precede their users.
+        // Count selected uses on the way back to each definition, including
+        // inputs needed only for recovery or by the terminator.
         for &block in &blocks {
             let start =
                 u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
             let (first, block_instructions) = superblock
                 .block_instruction_slice(block)
                 .ok_or(CompileError::InvalidBlock(block))?;
-            let mut run_source = None;
-            let mut run_start = instructions.len();
-            for (offset, instruction) in block_instructions.iter().enumerate() {
+            let mut load_idx_bloom = 0_u64;
+            let mut store_idx_bloom = 0_u64;
+            let mut mul_bloom = 0_u64;
+            let mut smul_bloom = 0_u64;
+            let mut fault_source = None;
+            for (offset, instruction) in block_instructions.iter().enumerate().rev() {
                 let opcode = instruction.opcode();
                 if is_tombstone(opcode) {
                     continue;
                 }
-                let inst = InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
                 let props = opcode.properties();
+                if props.contains(OpProperties::PURE) && instruction.result_count() == 0 {
+                    continue;
+                }
+                let inst = InstId::from_index(first + offset).ok_or(CompileError::CodeTooLarge)?;
+                if software_denormal_checks && props.contains(OpProperties::FLOATING_POINT) {
+                    // Under register pressure a denormal check can expand to
+                    // eight instructions per active lane, up to four per input.
+                    lowering_word_overhead = lowering_word_overhead
+                        .saturating_add(32 * usize::from(instruction.operand_count()));
+                }
+                if has_word_overhead {
+                    let overhead = super::lower::word_overhead(*instruction, call_clobbers);
+                    if overhead != 0 {
+                        lowering_word_overhead = lowering_word_overhead.saturating_add(overhead);
+                    }
+                }
+                match opcode {
+                    Opcode::LoadMem => {
+                        if let Some(&operand) = superblock
+                            .instruction_operands(instruction)
+                            .and_then(|operands| operands.get(1))
+                        {
+                            load_idx_bloom |= 1_u64 << (operand.index() & 63);
+                        }
+                    }
+                    Opcode::StoreMem => {
+                        if let Some(&operand) = superblock
+                            .instruction_operands(instruction)
+                            .and_then(|operands| operands.get(2))
+                        {
+                            store_idx_bloom |= 1_u64 << (operand.index() & 63);
+                        }
+                    }
+                    Opcode::Mul if has_signed_mul_rflags => {
+                        if let Some([a, b, ..]) = superblock.instruction_operands(instruction) {
+                            mul_bloom |= (1_u64 << (a.index() & 63)) | (1_u64 << (b.index() & 63));
+                        }
+                    }
+                    Opcode::SignedMulRflags => {
+                        if let Some([a, b, ..]) = superblock.instruction_operands(instruction) {
+                            smul_bloom |= (1_u64 << (a.index() & 63)) | (1_u64 << (b.index() & 63));
+                        }
+                    }
+                    _ => {}
+                }
+                let can_fault = props.contains(OpProperties::MAY_FAULT);
+                if instruction.operand_count() != 0 || can_fault {
+                    let input_start = machine_inputs.len() as u32;
+                    visit_machine_inputs(
+                        superblock,
+                        &representatives,
+                        inst,
+                        *instruction,
+                        |input| {
+                            let count = &mut uses[input.value.index()];
+                            *count = count.saturating_add(1);
+                            machine_inputs.push(input);
+                        },
+                    )?;
+                    machine_input_ranges[first + offset] =
+                        (input_start, machine_inputs.len() as u32);
+                }
+                // An instruction always owns its results. Only its inputs
+                // can refer to other values through aliases.
                 let keep = match opcode {
                     Opcode::Immediate => {
-                        instruction.result_count() != 0
-                            && all_values
-                                .get(instruction.result_start() as usize)
-                                .is_some_and(|v| {
-                                    v.use_count() >= 2
-                                        && ValueId::from_index(instruction.result_start() as usize)
-                                            .is_some_and(|result| {
-                                                reusable_immediate(
-                                                    superblock,
-                                                    block,
-                                                    result,
-                                                    *v,
-                                                    instruction,
-                                                    mem_idx_bloom,
-                                                    mul_reused_bloom,
-                                                )
-                                            })
-                                })
+                        let index = instruction.result_start() as usize;
+                        let value = all_values[index];
+                        value.use_count() >= 2
+                            && reusable_immediate(
+                                superblock,
+                                block,
+                                ValueId::from_index(index).ok_or(CompileError::CodeTooLarge)?,
+                                value,
+                                instruction,
+                                load_idx_bloom & store_idx_bloom,
+                                mul_bloom & smul_bloom,
+                            )
                     }
                     Opcode::ReadState | Opcode::LoadPf | Opcode::LoadAf => {
-                        let result_start = instruction.result_start() as usize;
-                        let idx = if has_alias {
-                            representatives[result_start].index()
-                        } else {
-                            result_start
-                        };
-                        uses[idx] != 0
+                        uses[instruction.result_start() as usize] != 0
                     }
                     _ if props.contains(OpProperties::PURE) => {
-                        let result_start = instruction.result_start() as usize;
-                        let result_count = usize::from(instruction.result_count());
-                        if result_count == 1 {
-                            let idx = if has_alias {
-                                representatives[result_start].index()
-                            } else {
-                                result_start
-                            };
-                            uses[idx] != 0
-                        } else if has_alias {
-                            (0..result_count)
-                                .any(|r| uses[representatives[result_start + r].index()] != 0)
+                        let start = instruction.result_start() as usize;
+                        let count = usize::from(instruction.result_count());
+                        if count == 1 {
+                            uses[start] != 0
                         } else {
-                            (0..result_count).any(|r| uses[result_start + r] != 0)
+                            uses[start..start + count].iter().any(|&n| n != 0)
                         }
                     }
                     _ => true,
                 };
-                if keep {
-                    let pos = instructions.len();
-                    let source = instruction.source();
-                    if source != run_source || source.is_none() {
-                        run_source = source;
-                        run_start = pos;
-                    }
-                    if source.is_some() && props.contains(OpProperties::MAY_FAULT) {
-                        if run_start < pos {
-                            pending_source_faults[run_start..pos].fill(1);
-                        }
-                        run_start = pos;
-                    }
-                    instructions.push(inst);
-                    pending_source_faults.push(0);
+                if !keep {
+                    continue;
                 }
+                // A result is speculative while another access for the
+                // same guest instruction can still fault.
+                let source = instruction.source();
+                let pending = fault_source.is_some() && source == fault_source;
+                fault_source = if can_fault || pending { source } else { None };
+                instructions.push(inst);
+                pending_source_faults.push(u8::from(pending));
             }
+            instructions[start as usize..].reverse();
+            pending_source_faults[start as usize..].reverse();
             let end = u32::try_from(instructions.len()).map_err(|_| CompileError::CodeTooLarge)?;
             block_ranges[block.index()] = (start, end);
+        }
+        if u32::try_from(machine_inputs.len()).is_err() {
+            return Err(CompileError::CodeTooLarge);
         }
 
         let layout = Self {
@@ -641,9 +612,12 @@ mod tests {
     }
 
     #[test]
-    fn schedules_a_reused_memory_index_immediate() {
+    fn keeps_reused_indices_and_inputs_for_recovery_and_exit() {
         let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
             .unwrap_or_else(|error| panic!("superblock must build: {error:?}"));
+        let previous = builder
+            .add_source(GuestSource::new(0x0ffc))
+            .unwrap_or_else(|error| panic!("previous source must fit: {error:?}"));
         let source = builder
             .add_source(GuestSource::new(0x1000))
             .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
@@ -651,6 +625,15 @@ mod tests {
         let mut block = builder
             .block(entry)
             .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+        let target = block
+            .read_state(previous, Type::I64, StateSlot::Gpr(1))
+            .unwrap_or_else(|error| panic!("target must build: {error:?}"));
+        let address = block
+            .register_view(target, Type::Address64)
+            .unwrap_or_else(|error| panic!("target alias must build: {error:?}"));
+        let saved = block
+            .read_state(previous, Type::I64, StateSlot::Gpr(2))
+            .unwrap_or_else(|error| panic!("saved value must build: {error:?}"));
         let base = block
             .read_state(source, Type::I64, StateSlot::Gpr(0))
             .unwrap_or_else(|error| panic!("base must build: {error:?}"));
@@ -678,7 +661,7 @@ mod tests {
                     },
                     false,
                 ),
-                [],
+                [aarch64_ir::RecoveryValue::new(StateSlot::Gpr(3), saved)],
             )
             .unwrap_or_else(|error| panic!("statepoint must build: {error:?}"));
         let value = block
@@ -688,7 +671,11 @@ mod tests {
             .store_mem(source, value, base, index, operand)
             .unwrap_or_else(|error| panic!("store must build: {error:?}"));
         block
-            .exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))
+            .exit(
+                Some(source),
+                ExitReason::Indirect,
+                ExitTarget::Value(address),
+            )
             .unwrap_or_else(|error| panic!("entry must close: {error:?}"));
 
         let superblock = builder
@@ -701,15 +688,28 @@ mod tests {
             &BufferPool::default(),
         )
         .unwrap_or_else(|error| panic!("layout must build: {error:?}"));
-        let scheduled = layout
+        let scheduled: Vec<_> = layout
             .instructions(entry)
             .unwrap_or_else(|| panic!("entry instructions must exist"))
-            .any(|(_, inst)| {
-                superblock
+            .map(|(pos, inst)| {
+                let instruction = superblock
                     .instruction(inst)
-                    .is_some_and(|instruction| instruction.opcode() == Opcode::Immediate)
-            });
-
-        assert!(scheduled);
+                    .unwrap_or_else(|| panic!("scheduled instruction must exist"));
+                (instruction.opcode(), layout.source_has_pending_fault(pos))
+            })
+            .collect();
+        assert_eq!(
+            scheduled,
+            [
+                (Opcode::ReadState, false),
+                (Opcode::ReadState, false),
+                (Opcode::ReadState, true),
+                (Opcode::Immediate, true),
+                (Opcode::LoadMem, true),
+                (Opcode::StoreMem, false),
+            ]
+        );
+        assert_eq!(layout.use_count(target), 1);
+        assert_eq!(layout.use_count(saved), 2);
     }
 }
