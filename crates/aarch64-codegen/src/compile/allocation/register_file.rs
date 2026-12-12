@@ -148,11 +148,7 @@ impl<C: AllocClass> RegisterFile<C> {
     ) -> Result<(), CompileError> {
         let uses = state.layout.use_count(value);
         if uses == 0 {
-            if state
-                .first_next
-                .get(value.index())
-                .is_some_and(|next| next & NEXT_USE_POSITION_MASK != 0)
-            {
+            if state.next_use(value) != 0 {
                 state.spill_new::<C>(value)?;
             }
             return Ok(());
@@ -209,10 +205,10 @@ impl<C: AllocClass> RegisterFile<C> {
         let preferred = self.preferred_register(state, value);
         let register = preferred
             .filter(|&register| self.register_is_free_for(register, value))
-            .or_else(|| self.free_register(state, active, preferred));
+            .or_else(|| self.free_register(state, preferred));
         let register = if let Some(register) = register {
             register
-        } else if let Some((register, resident)) = self.spill_candidate(state, active, preferred)? {
+        } else if let Some((register, resident)) = self.spill_candidate(state, preferred)? {
             self.unassign(register, resident.value);
             self.spill_resident(state, resident, register, Some(inst))?;
             register
@@ -266,9 +262,9 @@ impl<C: AllocClass> RegisterFile<C> {
             self.assign(state, active, register);
             return Ok(());
         }
-        if let Some(register) = self.free_register(state, active, preferred) {
+        if let Some(register) = self.free_register(state, preferred) {
             self.assign(state, active, register);
-        } else if let Some((register, resident)) = self.spill_candidate(state, active, preferred)? {
+        } else if let Some((register, resident)) = self.spill_candidate(state, preferred)? {
             self.unassign(register, resident.value);
             self.spill_resident(state, resident, register, Some(inst))?;
             self.assign(state, active, register);
@@ -305,8 +301,7 @@ impl<C: AllocClass> RegisterFile<C> {
         }
         if self.assigned[index].is_none()
             && state.current_locations[resident.value.index()].get() != Some(C::location(register))
-            && self.coalesced_input(state, active, instruction, result_index)
-                == Some(resident.value)
+            && self.coalesced_input(state, instruction, result_index) == Some(resident.value)
             && state.assign_input_alias(resident.value, C::location(register))
         {
             self.static_values[index] = None;
@@ -476,13 +471,12 @@ impl<C: AllocClass> RegisterFile<C> {
     fn spill_candidate(
         &self,
         state: &mut AllocationState<'_>,
-        active: ActiveValue,
         preferred: Option<Register<C>>,
     ) -> Result<Option<(Register<C>, ActiveValue)>, CompileError> {
         let mut best = None;
         let mut best_distance = u32::MAX;
         for register in self.allocatable.iter() {
-            if self.preferred_conflicts(state, register, active, preferred) {
+            if self.preferred_conflicts(state, register, preferred) {
                 continue;
             }
             let Some(resident) = self.assigned[register.index() as usize] else {
@@ -508,7 +502,6 @@ impl<C: AllocClass> RegisterFile<C> {
     fn free_register(
         &self,
         state: &AllocationState<'_>,
-        active: ActiveValue,
         preferred: Option<Register<C>>,
     ) -> Option<Register<C>> {
         let mut disallowed = self
@@ -524,7 +517,7 @@ impl<C: AllocClass> RegisterFile<C> {
         #[cfg(debug_assertions)]
         {
             let expected = self.allocatable.iter().find(|&register| {
-                !self.preferred_conflicts(state, register, active, preferred)
+                !self.preferred_conflicts(state, register, preferred)
                     && self.register_is_free(register)
             });
             debug_assert_eq!(candidate, expected);
@@ -540,12 +533,12 @@ impl<C: AllocClass> RegisterFile<C> {
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Option<Register<C>> {
-        let input = self.coalesced_input(state, active, instruction, result_index)?;
+        let input = self.coalesced_input(state, instruction, result_index)?;
         let register = state.current_locations[input.index()]
             .get()
             .and_then(C::register)?;
         (self.allocatable.contains(register)
-            && !self.preferred_conflicts(state, register, active, preferred)
+            && !self.preferred_conflicts(state, register, preferred)
             && self.register_is_free_for(register, active.value))
         .then_some(register)
     }
@@ -553,38 +546,22 @@ impl<C: AllocClass> RegisterFile<C> {
     fn coalesced_input(
         &self,
         state: &AllocationState<'_>,
-        active: ActiveValue,
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Option<ValueId> {
-        let (def_instruction, result) = if instruction.result_start() as usize
-            + usize::from(result_index)
-            == active.value.index()
-        {
-            (instruction, result_index)
-        } else {
-            let ValueDef::Instruction { inst, result } =
-                state.superblock.value(active.value)?.definition()
-            else {
-                return None;
-            };
-            let result = u8::try_from(result).ok()?;
-            let instruction = *state.superblock.instruction(inst)?;
-            (instruction, result)
-        };
-        let operand = def_instruction
+        let operand = instruction
             .opcode()
-            .coalesced_operand(result)
+            .coalesced_operand(result_index)
             .or_else(|| {
                 matches!(
-                    def_instruction.opcode(),
+                    instruction.opcode(),
                     Opcode::Truncate | Opcode::ZeroExtend | Opcode::SignExtend | Opcode::Extract
                 )
                 .then_some(0)
             })?;
         let input = state
             .superblock
-            .instruction_operands(&def_instruction)?
+            .instruction_operands(&instruction)?
             .get(operand as usize)
             .copied()?;
         Some(super::super::selection::representative(state.representatives, input))
@@ -594,13 +571,11 @@ impl<C: AllocClass> RegisterFile<C> {
         &self,
         state: &AllocationState<'_>,
         register: Register<C>,
-        active: ActiveValue,
         preferred: Option<Register<C>>,
     ) -> bool {
         if C::protected(state, register) {
             return true;
         }
-        let _ = active;
         self.fixed.contains(register) && preferred != Some(register)
     }
 

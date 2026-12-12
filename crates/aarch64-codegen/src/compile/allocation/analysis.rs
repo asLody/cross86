@@ -4,7 +4,7 @@ pub(super) struct OperandInfo {
     pub(super) ranges: Vec<IndexRange>,
     pub(super) allocations: Vec<AllocatedOperand>,
     pub(super) next: Vec<u32>,
-    pub(super) first_next: Vec<u32>,
+    pub(super) first_uses: Vec<u32>,
     pub(super) preferences: Vec<Option<StaticRegister>>,
     pub(super) static_accesses: Vec<Option<StaticAccess>>,
     pub(super) static_access_ranges: Vec<(u32, u32)>,
@@ -27,7 +27,7 @@ impl OperandInfo {
             ranges: pool.take_ranges(),
             allocations: pool.take_allocated_operands(),
             next: pool.take_positions(),
-            first_next: pool.take_positions(),
+            first_uses: pool.take_positions(),
             preferences: pool.take_static_registers(),
             static_accesses: pool.take_static_accesses(),
             static_access_ranges: pool.take_block_ranges(),
@@ -46,17 +46,17 @@ impl OperandInfo {
         info.allocations.reserve(machine_inputs_len);
         info.next.clear();
         info.next.reserve(machine_inputs_len);
-        info.first_next.clear();
-        info.first_next.resize(superblock.value_count(), 0);
+        // Uses are local to the defining block. The backward walk leaves
+        // each value at its first use, ready for forward allocation.
+        info.first_uses.resize(superblock.value_count(), 0);
         info.preferences.resize(superblock.value_count(), None);
 
         let all_instructions = superblock.instruction_slice();
         let all_values = superblock.value_slice();
-        let has_alias = superblock.has_alias();
         let collect_rmw = !precise_fault_flags && superblock.has_aux_flag_store();
         let mut rmw_stores = pool.take_rmw_stores();
-        let mut value_state = pool.take_block_ranges();
-        value_state.resize(superblock.value_count(), (0, 0));
+        let mut last_inputs = pool.take_positions();
+        last_inputs.resize(superblock.value_count(), 0);
         let mut next_gpr = [None; 32];
         let mut next_vector = [None; 32];
         let mut live_in_gpr: [Option<ValueId>; 32] = [None; 32];
@@ -80,10 +80,11 @@ impl OperandInfo {
                 .terminator_inputs(block)
                 .ok_or(CompileError::InvalidBlock(block))?
             {
-                let slot = value_state
+                let slot = last_inputs
                     .get_mut(value.index())
                     .ok_or(CompileError::InvalidValue(value))?;
-                *slot = (TERMINATOR_USE, 1 | HAS_LOWERING_USE);
+                *slot = TERMINATOR_USE;
+                info.first_uses[value.index()] = 1 | HAS_LOWERING_USE;
             }
             let (block_start, instructions) = layout
                 .instruction_slice(block)
@@ -106,23 +107,6 @@ impl OperandInfo {
                 }
                 let result_count = instruction.result_count();
                 let result_start = instruction.result_start() as usize;
-                if result_count == 1 {
-                    let idx = if has_alias {
-                        representatives[result_start].index()
-                    } else {
-                        result_start
-                    };
-                    info.first_next[idx] = value_state[idx].1;
-                } else if result_count != 0 {
-                    for result in 0..result_count {
-                        let idx = if has_alias {
-                            representatives[result_start + usize::from(result)].index()
-                        } else {
-                            result_start + usize::from(result)
-                        };
-                        info.first_next[idx] = value_state[idx].1;
-                    }
-                }
                 let props = opcode.properties();
                 let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if precise_fault_flags
@@ -170,19 +154,20 @@ impl OperandInfo {
                             }
                         };
                         let start = info.allocations.len();
-                        let slot = &mut value_state[input.value.index()];
+                        let slot = &mut last_inputs[input.value.index()];
                         let mut operand = AllocatedOperand::pending(input.value, role);
-                        operand.mark_kill_if(slot.0 == 0);
+                        operand.mark_kill_if(*slot == 0);
                         info.allocations.push(operand);
-                        slot.0 = (start + 1) as u32;
-                        info.next.push(slot.1);
-                        let lowering = (slot.1 & HAS_LOWERING_USE)
+                        *slot = (start + 1) as u32;
+                        let next = &mut info.first_uses[input.value.index()];
+                        info.next.push(*next);
+                        let lowering = (*next & HAS_LOWERING_USE)
                             | if operand.is_recovery() {
                                 0
                             } else {
                                 HAS_LOWERING_USE
                             };
-                        slot.1 = next_position | lowering;
+                        *next = next_position | lowering;
                         (start, start + 1)
                     }
                     [i0, i1]
@@ -202,19 +187,21 @@ impl OperandInfo {
                             unreachable!()
                         };
                         let start = info.allocations.len();
-                        let s0 = &mut value_state[i0.value.index()];
+                        let s0 = &mut last_inputs[i0.value.index()];
                         let mut op0 = AllocatedOperand::pending(i0.value, OperandRole::input(l0));
-                        op0.mark_kill_if(s0.0 == 0);
-                        s0.0 = (start + 1) as u32;
-                        info.next.push(s0.1);
-                        s0.1 = next_position | HAS_LOWERING_USE;
+                        op0.mark_kill_if(*s0 == 0);
+                        *s0 = (start + 1) as u32;
+                        let next = &mut info.first_uses[i0.value.index()];
+                        info.next.push(*next);
+                        *next = next_position | HAS_LOWERING_USE;
 
-                        let s1 = &mut value_state[i1.value.index()];
+                        let s1 = &mut last_inputs[i1.value.index()];
                         let mut op1 = AllocatedOperand::pending(i1.value, OperandRole::input(l1));
-                        op1.mark_kill_if(s1.0 == 0);
-                        s1.0 = (start + 2) as u32;
-                        info.next.push(s1.1);
-                        s1.1 = next_position | HAS_LOWERING_USE;
+                        op1.mark_kill_if(*s1 == 0);
+                        *s1 = (start + 2) as u32;
+                        let next = &mut info.first_uses[i1.value.index()];
+                        info.next.push(*next);
+                        *next = next_position | HAS_LOWERING_USE;
 
                         info.allocations.push(op0);
                         info.allocations.push(op1);
@@ -222,7 +209,7 @@ impl OperandInfo {
                     }
                     _ => {
                         let mut operands =
-                            InstructionOperands::new(&mut info.allocations, &mut value_state);
+                            InstructionOperands::new(&mut info.allocations, &mut last_inputs);
                         for input in machine_inputs {
                             let role = match input.role {
                                 MachineInputRole::Input { late } => OperandRole::input(late),
@@ -245,7 +232,7 @@ impl OperandInfo {
                             inst_allocs.iter().zip(inst_next.iter_mut()).rev()
                         {
                             let value = operand.value();
-                            let next_use = &mut value_state[value.index()].1;
+                            let next_use = &mut info.first_uses[value.index()];
                             *next_slot = *next_use;
                             let lowering = (*next_use & HAS_LOWERING_USE)
                                 | if operand.is_recovery() {
@@ -396,7 +383,7 @@ impl OperandInfo {
             )?;
         }
         pool.give_rmw_stores(rmw_stores);
-        pool.give_block_ranges(value_state);
+        pool.give_positions(last_inputs);
         Ok(info)
     }
 }
@@ -637,19 +624,19 @@ const fn rmw_flag_opcode(opcode: Opcode) -> bool {
 
 pub(super) struct InstructionOperands<'a> {
     allocations: &'a mut Vec<AllocatedOperand>,
-    value_state: &'a mut [(u32, u32)],
+    last_inputs: &'a mut [u32],
     start: usize,
 }
 
 impl<'a> InstructionOperands<'a> {
     pub(super) fn new(
         allocations: &'a mut Vec<AllocatedOperand>,
-        value_state: &'a mut [(u32, u32)],
+        last_inputs: &'a mut [u32],
     ) -> Self {
         let start = allocations.len();
         Self {
             allocations,
-            value_state,
+            last_inputs,
             start,
         }
     }
@@ -682,7 +669,7 @@ impl<'a> InstructionOperands<'a> {
 
     #[inline(always)]
     pub(super) fn dedup_recovery_ordered(&mut self, value: ValueId, early_clobber: bool) -> bool {
-        let last = self.value_state[value.index()].0;
+        let last = self.last_inputs[value.index()];
         let hit = if last != TERMINATOR_USE && (last as usize) > self.start {
             let prev = &mut self.allocations[last as usize - 1];
             if prev.is_recovery() {
@@ -709,7 +696,7 @@ impl<'a> InstructionOperands<'a> {
     #[inline(always)]
     pub(super) fn push_unique(&mut self, value: ValueId, role: OperandRole) {
         let index = self.allocations.len();
-        let last = self.value_state[value.index()].0;
+        let last = self.last_inputs[value.index()];
         let mut operand = AllocatedOperand::pending(value, role);
         operand.mark_kill_if(last == 0);
         if (last != TERMINATOR_USE) & (last as usize > self.start) {
@@ -724,7 +711,7 @@ impl<'a> InstructionOperands<'a> {
             }
         }
         self.allocations.push(operand);
-        self.value_state[value.index()].0 = u32::try_from(index + 1)
+        self.last_inputs[value.index()] = u32::try_from(index + 1)
             .unwrap_or_else(|_| unreachable!("operand index is representable"));
     }
 

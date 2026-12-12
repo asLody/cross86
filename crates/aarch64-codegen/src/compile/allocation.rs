@@ -239,7 +239,6 @@ pub(super) struct Allocation {
     available_vectors: Vec<u32>,
     spill_bytes: u32,
     input_next: Vec<u32>,
-    first_next: Vec<u32>,
     preferences: Vec<Option<StaticRegister>>,
     static_accesses: Vec<Option<StaticAccess>>,
     static_access_ranges: Vec<(u32, u32)>,
@@ -321,7 +320,6 @@ impl Allocation {
         pool.give_positions(self.available_gprs);
         pool.give_positions(self.available_vectors);
         pool.give_positions(self.input_next);
-        pool.give_positions(self.first_next);
         pool.give_static_registers(self.preferences);
         pool.give_static_accesses(self.static_accesses);
         pool.give_block_ranges(self.static_access_ranges);
@@ -353,7 +351,7 @@ impl Allocation {
             ranges,
             allocations,
             next,
-            first_next,
+            first_uses,
             preferences,
             static_accesses,
             static_access_ranges,
@@ -395,7 +393,6 @@ impl Allocation {
             available_vectors,
             spill_bytes: 0,
             input_next: next,
-            first_next,
             preferences,
             static_accesses,
             static_access_ranges,
@@ -404,14 +401,12 @@ impl Allocation {
             live_ins,
             spill_slots: pool.take_spill_slots(),
             current_locations: pool.take_locations(),
-            current_next_uses: pool.take_positions(),
+            current_next_uses: first_uses,
         };
         allocation.spill_slots.clear();
         allocation
             .current_locations
             .resize(value_count, PackedLocation::NONE);
-        allocation.current_next_uses.clear();
-        allocation.current_next_uses.resize(value_count, 0);
         allocation.input_ranges = ranges;
         allocation.allocated_operands = allocations;
         Ok(allocation)
@@ -461,7 +456,6 @@ impl Allocation {
             available_vectors,
             spill_bytes,
             input_next,
-            first_next,
             preferences,
             static_accesses,
             static_access_ranges,
@@ -492,7 +486,6 @@ impl Allocation {
             input_ranges,
             allocated_operands,
             input_next,
-            first_next,
             block,
             config,
             current_locations,
@@ -807,7 +800,6 @@ struct AllocationState<'a> {
     representatives: &'a [ValueId],
     current_locations: &'a mut [PackedLocation],
     input_next: &'a mut Vec<u32>,
-    first_next: &'a mut Vec<u32>,
     current_inst: Option<aarch64_ir::InstId>,
     current_position: usize,
     protected_gprs: RegisterSet<GprClass>,
@@ -1010,11 +1002,7 @@ impl AllocationState<'_> {
 
     #[inline]
     fn record_result(&mut self, result: ValueId) {
-        let storage = super::selection::representative(self.representatives, result);
-        if storage == result {
-            self.next_uses[storage.index()] = self.first_next[storage.index()];
-        }
-        self.result_locations[result.index()] = self.current_locations[storage.index()];
+        self.result_locations[result.index()] = self.current_locations[result.index()];
     }
 
     fn record_terminator_value(&mut self, value: ValueId) {
@@ -1109,7 +1097,6 @@ impl<'a> BlockAllocator<'a> {
         input_ranges: &'a [IndexRange],
         allocated_operands: &'a mut [AllocatedOperand],
         input_next: &'a mut Vec<u32>,
-        first_next: &'a mut Vec<u32>,
         block: BlockId,
         config: CompileConfig,
         current_locations: &'a mut [PackedLocation],
@@ -1138,7 +1125,6 @@ impl<'a> BlockAllocator<'a> {
                 representatives,
                 current_locations,
                 input_next,
-                first_next,
                 current_inst: None,
                 current_position: 0,
                 protected_gprs: RegisterSet::EMPTY,
@@ -1381,27 +1367,23 @@ impl<'a> BlockAllocator<'a> {
         instruction: aarch64_ir::Instruction,
         result_index: u8,
     ) -> Result<(), CompileError> {
-        let storage = super::selection::representative(self.state.representatives, value);
         let record = *all_values
-            .get(storage.index())
-            .ok_or(CompileError::InvalidValue(storage))?;
-        let value_is_immediate = if storage == value {
-            instruction.opcode() == Opcode::Immediate
-        } else {
-            record.is_immediate()
-        };
+            .get(value.index())
+            .ok_or(CompileError::InvalidValue(value))?;
+        debug_assert!(!record.is_alias());
+        let value_is_immediate = instruction.opcode() == Opcode::Immediate;
         let ty = record.ty();
         if GprClass::accepts(ty) {
             self.gprs.allocate_value(
                 &mut self.state,
-                storage,
+                value,
                 inst,
                 instruction,
                 result_index,
                 value_is_immediate,
             )
         } else if VectorClass::accepts(ty) {
-            self.allocate_vector_value(storage, inst, instruction, result_index, value_is_immediate)
+            self.allocate_vector_value(value, inst, instruction, result_index, value_is_immediate)
         } else {
             Ok(())
         }
@@ -1631,7 +1613,7 @@ mod tests {
     fn recovery_operand_inherits_late_from_same_instruction_input() {
         let value = ValueId::from_index(0).unwrap_or_else(|| unreachable!());
         let mut allocations = Vec::new();
-        let mut last_inputs = [(0_u32, 0_u32); 1];
+        let mut last_inputs = [0_u32; 1];
         {
             let mut operands = InstructionOperands::new(&mut allocations, &mut last_inputs);
             operands.push(value, OperandRole::input(true));
