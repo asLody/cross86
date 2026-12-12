@@ -1384,6 +1384,27 @@ impl SuperBlock {
         }
     }
 
+    /// Replace a single-result instruction with a reference to an earlier
+    /// value. Its users keep their IDs, including uses in recovery records.
+    pub(crate) fn replace_with_alias(
+        &mut self,
+        inst: InstId,
+        result: ValueId,
+        replacement: ValueId,
+    ) {
+        debug_assert_eq!(self.instructions[inst].result_count(), 1);
+        debug_assert_eq!(self.result_id(inst, 0), Some(result));
+        debug_assert!(replacement.index() < result.index());
+        debug_assert_eq!(self.values[result].ty(), self.values[replacement].ty());
+        self.remove_instruction(inst);
+        for _ in 0..self.values[result].use_count() {
+            self.retain_value(replacement);
+        }
+        self.values[result].set_alias(replacement);
+        self.hints |= hints::ALIAS;
+        self.instructions[inst].discard_results(Opcode::Nop, 0);
+    }
+
     #[inline]
     pub(crate) fn remove_instruction(&mut self, inst: InstId) {
         let Some(instruction) = self.instructions.get(inst).copied() else {

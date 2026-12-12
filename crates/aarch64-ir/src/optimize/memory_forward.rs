@@ -324,14 +324,7 @@ fn forward_block(superblock: &mut SuperBlock, block: BlockId, order: &mut Option
                                 .allows(superblock, block, index)
                         })
                 }) {
-                    let replacement = hit.value;
-                    superblock.remove_instruction(inst);
-                    for _ in 0..superblock.values[result].use_count() {
-                        superblock.retain_value(replacement);
-                    }
-                    superblock.values[result].set_alias(replacement);
-                    superblock.hints |= crate::superblock::hints::ALIAS;
-                    superblock.instructions[inst].discard_results(Opcode::Nop, 0);
+                    superblock.replace_with_alias(inst, result, hit.value);
                 } else {
                     invalidate_all_slots(&mut slots);
                     insert_slot(

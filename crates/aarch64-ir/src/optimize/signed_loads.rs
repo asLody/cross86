@@ -86,13 +86,7 @@ fn combine_signed_load(superblock: &mut SuperBlock, index: usize) -> bool {
     }
     superblock.values[input].set_type(ty);
     superblock.instructions[load].replace_opcode(Opcode::LoadSignedMem, instruction.aux());
-    superblock.remove_instruction(inst);
-    for _ in 0..superblock.values[result].use_count() {
-        superblock.retain_value(input);
-    }
-    superblock.values[result].set_alias(input);
-    superblock.hints |= crate::superblock::hints::ALIAS;
-    superblock.instructions[inst].discard_results(Opcode::Nop, 0);
+    superblock.replace_with_alias(inst, result, input);
     true
 }
 

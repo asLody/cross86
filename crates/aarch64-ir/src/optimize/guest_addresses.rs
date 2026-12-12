@@ -90,6 +90,10 @@ pub fn reuse_guest_addresses(superblock: &mut SuperBlock) {
             }
         }
         if let Some((base, offset)) = matched {
+            if offset == 0 {
+                superblock.replace_with_alias(inst, result, base);
+                continue;
+            }
             superblock.retain_value(base);
             superblock.values[result].clear_opcode_flags();
             superblock.instructions[inst] = Instruction::new(
@@ -361,6 +365,71 @@ mod tests {
     }
 
     #[test]
+    fn repeated_addresses_observe_intervening_memory_operations() -> Result<(), crate::BuildError> {
+        for (between, order, forwarded) in [
+            (Opcode::Nop, MemoryOrder::Relaxed, true),
+            (Opcode::Nop, MemoryOrder::AcqRel, true),
+            (Opcode::Nop, MemoryOrder::Barriered, false),
+            (Opcode::Fence, MemoryOrder::AcqRel, false),
+            (Opcode::AtomicAddMem, MemoryOrder::AcqRel, false),
+            (Opcode::StoreMem, MemoryOrder::Relaxed, false),
+        ] {
+            let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)?;
+            let source = builder.add_source(GuestSource::new(0x1000))?;
+            let mut b = builder.block(builder.entry())?;
+            b.set_statepoint(
+                source,
+                FlagRecovery::new(
+                    RecoveryFlags::Native {
+                        carry_inverted: false,
+                    },
+                    false,
+                ),
+                [],
+            )?;
+            let access = MemoryAccess::temporal(
+                AccessSize::Qword,
+                Alignment::Unknown,
+                order,
+                FaultMode::Guest,
+                RestartMode::Source,
+            )
+            .unwrap_or_else(|err| panic!("memory access must build: {err:?}"));
+            let id = b.add_memory(access)?;
+            let memory = MemoryOperand::new(id, MemoryOffset::Base);
+            let first = b.guest_address(source, 0x20_0000)?;
+            let stored = b.immediate(source, Type::I64, 42)?;
+            b.store_mem(source, stored, first, first, memory)?;
+            match between {
+                Opcode::Fence => b.fence(source, crate::FenceKind::Full)?,
+                Opcode::AtomicAddMem => {
+                    b.atomic_add_mem(source, stored, first, first, Type::I64, memory)?;
+                }
+                Opcode::StoreMem => {
+                    let overlap = MemoryOperand::new(id, MemoryOffset::Unscaled(4));
+                    b.store_mem(source, stored, first, first, overlap)?;
+                }
+                _ => {}
+            }
+            let again = b.guest_address(source, 0x20_0000)?;
+            let loaded = b.load_mem(source, again, again, Type::I64, memory)?;
+            b.write_state(source, loaded, StateSlot::Gpr(0))?;
+            b.exit(Some(source), ExitReason::Return, ExitTarget::None)?;
+            let mut ir = builder.finish()?;
+            reuse_guest_addresses(&mut ir);
+            assert_eq!(ir.resolve_alias(again), Some(first));
+            super::super::memory_forward::forward(&mut ir);
+            assert_eq!(
+                ir.resolve_alias(loaded) == Some(stored),
+                forwarded,
+                "{between:?} {order:?}"
+            );
+            assert!(crate::verify(&ir).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nearby_addresses_share_a_base_without_crossing_blocks() {
         let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
         let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
@@ -394,15 +463,14 @@ mod tests {
             .unwrap();
         let mut ir = builder.finish().unwrap();
         reuse_guest_addresses(&mut ir);
-        for index in 1..5 {
+        assert_eq!(ir.resolve_alias(values[3]), Some(values[0]));
+        assert_eq!(ir.use_count(values[0]), Some(5));
+        for (index, offset) in [(1, 0x24), (2, -0x24), (4, 0x100000)] {
             let (inst, _) = ir.defining_instruction(values[index]).unwrap();
             let instruction = ir.instruction(inst).unwrap();
             assert_eq!(instruction.opcode(), Opcode::AddConstant);
             assert_eq!(ir.operands(inst), Some(&[values[0]][..]));
-            assert_eq!(
-                instruction.aux() as i64,
-                [0x24, -0x24, 0, 0x100000][index - 1]
-            );
+            assert_eq!(instruction.aux() as i64, offset);
         }
         for value in [values[0], values[5], last] {
             let (inst, _) = ir.defining_instruction(value).unwrap();
