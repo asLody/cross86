@@ -2570,6 +2570,7 @@ aarch64_ir_macros::define_ops! {
 
     #[reads_memory]
     #[faultable]
+    #[fault_early_clobber]
     #[late_use(mask)]
     #[aux(address: crate::MemoryOperand)]
     LoadVectorMasked(mask: V128, base, index) -> (value: V128);
@@ -3500,6 +3501,7 @@ mod tests {
         let early = OpProperties::FAULT_EARLY_CLOBBER;
         assert!(Opcode::AtomicNegMem.properties().contains(early));
         assert!(Opcode::StringCopy.properties().contains(early));
+        assert!(Opcode::LoadVectorMasked.properties().contains(early));
         assert!(!Opcode::LoadMemPair.properties().contains(early));
         assert!(!Opcode::VectorFpFmaPair.properties().contains(early));
         assert_ne!(Opcode::VectorFpFmaPair.late_uses(), 0);

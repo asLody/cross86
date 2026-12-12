@@ -3966,6 +3966,49 @@ mod tests {
     }
 
     #[test]
+    fn masked_load_fault_preserves_both_halves_of_the_destination() {
+        let _guard = cross86_test_guard();
+        let mut request = TestRequest {
+            guest_mode: GuestMode::X86_64,
+            mem_base: crate::generate::TEST_MEM_BASE_X64,
+            mem_len: 0x1000,
+            mem_layout: MemoryLayout::ReadWrite,
+            ..TestRequest::default()
+        };
+        request.gpr[Gpr::Rsp.index()] = guest_rsp(request.guest_mode);
+        request.gpr[Gpr::Rdi.index()] = request.mem_base;
+        let fault = crate::generate::TEST_FAULT_BASE_X64;
+        request.gpr[Gpr::Rsi.index()] = fault;
+        request.mem_init[0x20..0x30].fill(0x42);
+        request.mem_init[0x30..0x40].fill(0xa5);
+        let program = [
+            0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu ymm1, [rdi + 32]
+            0xc4, 0xe2, 0xed, 0x8c, 0x0e, // vpmaskmovq ymm1, ymm2, [rsi]
+        ];
+        request.code_len = program.len() as u16;
+        request.code_bytes[..program.len()].copy_from_slice(&program);
+        request.instruction_starts[0] = 1;
+        request.instruction_starts[5] = 1;
+        for lane in 0..4 {
+            request.xmm[2] = [0; 16];
+            request.ymm_hi[2] = [0; 16];
+            let mask = if lane < 2 {
+                &mut request.xmm[2]
+            } else {
+                &mut request.ymm_hi[2]
+            };
+            mask[(lane % 2) * 8 + 7] = 0x80;
+            let response =
+                run_cross86(&request).unwrap_or_else(|err| panic!("masked load failed: {err:?}"));
+            assert!(response.faulted);
+            assert_eq!(response.fault_trap, TrapVector::Pf as u8);
+            assert_eq!(response.fault_addr, fault + lane as u64 * 8);
+            assert_eq!(response.xmm[1], [0x42; 16], "lane {lane}");
+            assert_eq!(response.ymm_hi[1], [0xa5; 16], "lane {lane}");
+        }
+    }
+
+    #[test]
     fn avx_quiet_mask_compare_does_not_set_invalid_for_quiet_nan() {
         let _guard = cross86_test_guard();
         let mut request = TestRequest {
