@@ -825,34 +825,25 @@ impl LowerCtx<'_, '_, '_> {
         upper: ValueId,
         input: ValueId,
     ) -> Result<(), CompileError> {
-        let target =
-            FpSize::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
-        if target != FpSize::F64 {
+        if FpSize::decode(self.aux()) != Some(FpSize::F64) {
             return Err(CompileError::InvalidInstruction(self.inst));
         }
         if !self.needed(lower) && !self.needed(upper) {
             return Ok(());
         }
         let input = self.input_vector(input)?;
-        let lower_needed = self.needed(lower);
-        let upper_needed = self.needed(upper);
-        let (low_result, low_spill) = if lower_needed {
-            self.output_vector(lower)?
-        } else {
-            (self.vector_scratch.take()?, None)
-        };
-        let (high_result, high_spill) = if upper_needed {
-            self.output_vector(upper)?
-        } else {
-            (self.vector_scratch.take()?, None)
-        };
-        self.emit_vector_signed_to_fp_half(target, high_result, input, VectorHalf::Upper)?;
-        self.emit_vector_signed_to_fp_half(target, low_result, input, VectorHalf::Lower)?;
-        if lower_needed {
-            self.finish_vector(low_result, low_spill)?;
+        // Either result may reuse the input register. Read the other half first.
+        let mut halves = [(lower, VectorHalf::Lower), (upper, VectorHalf::Upper)];
+        if self.result_location(lower) == Some(Location::Vector(input)) {
+            halves.swap(0, 1);
         }
-        if upper_needed {
-            self.finish_vector(high_result, high_spill)?;
+        for (result, half) in halves {
+            // Every signed dword is exactly representable in binary64.
+            if self.needed(result) {
+                let (dst, spill) = self.output_vector(result)?;
+                self.emit_vector_signed_to_f64(dst, input, half)?;
+                self.finish_vector(dst, spill)?;
+            }
         }
         Ok(())
     }
@@ -867,34 +858,27 @@ impl LowerCtx<'_, '_, '_> {
             FpSize::F32 => jit!(self.writer();
                 scvtf V(dst.index()).s4, V(input.index()).s4
             )?,
-            FpSize::F64 => {
-                self.emit_vector_signed_to_fp_half(target, dst, input, VectorHalf::Lower)?
-            }
+            FpSize::F64 => self.emit_vector_signed_to_f64(dst, input, VectorHalf::Lower)?,
         }
         Ok(())
     }
 
-    fn emit_vector_signed_to_fp_half(
+    fn emit_vector_signed_to_f64(
         &mut self,
-        target: FpSize,
         dst: VectorRegister,
         input: VectorRegister,
         half: VectorHalf,
     ) -> Result<(), CompileError> {
-        if target != FpSize::F64 {
-            return Err(CompileError::InvalidInstruction(self.inst));
-        }
-        let wide = self.vector_scratch.take()?;
         match half {
             VectorHalf::Lower => jit!(self.writer();
-                sxtl V(wide.index()).d2, V(input.index()).s2
+                sxtl V(dst.index()).d2, V(input.index()).s2
             )?,
             VectorHalf::Upper => jit!(self.writer();
-                sxtl2 V(wide.index()).d2, V(input.index()).s4
+                sxtl2 V(dst.index()).d2, V(input.index()).s4
             )?,
         }
         jit!(self.writer();
-            scvtf V(dst.index()).d2, V(wide.index()).d2
+            scvtf V(dst.index()).d2, V(dst.index()).d2
         )?;
         Ok(())
     }
