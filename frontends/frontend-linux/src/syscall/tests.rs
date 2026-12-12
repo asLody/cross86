@@ -3109,6 +3109,50 @@ fn openat_proc_self_maps_reports_guest_regions() {
 }
 
 #[test]
+fn openat_proc_statm_reads_the_registered_child() {
+    use super::fs::FileSyscalls;
+
+    const O_WRONLY: u64 = 1;
+
+    let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
+        .unwrap_or_else(|err| panic!("process creation failed: {err}"));
+    process.set_trace_shared(snap::install(None));
+    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+    let child = std::process::Command::new("/bin/true")
+        .spawn()
+        .unwrap_or_else(|err| panic!("child spawn failed: {err}"));
+    let pid = child.id();
+    let path = format!("/proc/{pid}/statm");
+    let addr = 0x4200_5000;
+    map_bytes(&process, addr, format!("{path}\0").as_bytes());
+    let open = || dispatcher.handle_openat(abi::AT_FDCWD, addr, abi::O_RDONLY as u64, 0);
+
+    assert_eq!(open(), Err(abi::ENOENT));
+    snap::register_process(&process, u64::from(pid));
+    assert_eq!(
+        dispatcher.handle_openat(abi::AT_FDCWD, addr, O_WRONLY, 0),
+        Err(abi::EACCES)
+    );
+    let fd = open().unwrap_or_else(|err| panic!("statm open failed: {err}"));
+    let target = fs::read_link(format!("/proc/self/fd/{fd}"));
+    hostcalls::close_quietly(fd);
+    assert_eq!(dispatcher.handle_wait4(pid as i32, 0, 0, 0), Ok(pid as i32));
+    assert_eq!(open(), Err(abi::ENOENT));
+    assert_eq!(
+        target.unwrap_or_else(|err| panic!("statm readlink failed: {err}")),
+        Path::new(&path)
+    );
+
+    process
+        .write_memory(addr, b"/proc/self/statm\0")
+        .unwrap_or_else(|err| panic!("path write failed: {err}"));
+    let fd = open().unwrap_or_else(|err| panic!("self statm open failed: {err}"));
+    let bytes = read_all_host_fd(fd);
+    hostcalls::close_quietly(fd);
+    assert_eq!(bytes, procfs::build_proc_self_statm(&process).as_bytes());
+}
+
+#[test]
 fn openat_proc_self_auxv_reports_guest_entries() {
     let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));

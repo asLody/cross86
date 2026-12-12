@@ -99,17 +99,21 @@ pub(crate) fn open_special_file(
                 )
             }
         }
-        ProcPidEntry::Statm => {
-            if !proc_pid_exists(process, pid) {
+        ProcPidEntry::Statm if pid != hostcalls::getpid() => {
+            if !snap::has_process(process, pid) {
                 Err(abi::ENOENT)
+            } else if guest_flags & OPEN_ACCESS_MODE_MASK != abi::O_RDONLY {
+                Err(abi::EACCES)
             } else {
-                open_synthetic_file(
-                    c"cross86-proc-self-statm",
-                    build_proc_self_statm(process).as_bytes(),
-                    guest_flags,
-                )
+                // Only the kernel knows the other process's resident page count.
+                return None;
             }
         }
+        ProcPidEntry::Statm => open_synthetic_file(
+            c"cross86-proc-self-statm",
+            build_proc_self_statm(process).as_bytes(),
+            guest_flags,
+        ),
         ProcPidEntry::Exe => open_proc_pid_exe(process, pid, guest_flags),
     })
 }
