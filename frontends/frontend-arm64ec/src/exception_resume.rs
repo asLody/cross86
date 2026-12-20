@@ -36,6 +36,10 @@ impl ExceptionStack {
         Self { frames: Vec::new() }
     }
 
+    pub(crate) fn has_frames(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     pub(crate) fn save(&mut self, guest: &GuestContext, rip: u64, rsp: u64) {
         self.frames.push(ExceptionResume {
             auxiliary_flags: guest.arithmetic_flags & AUXILIARY_FLAGS,

@@ -256,6 +256,43 @@ mod tests {
         assert_eq!(guest.reconstruct_rflags(), 0x0020_0683);
         assert_eq!(guest.df, 1);
     }
+
+    #[test]
+    fn preserve_x87_keeps_guest_x87_metadata_when_incoming_words_are_zeroed() {
+        let mut guest = GuestContext::default();
+        guest.fp_control = 0x037f;
+        guest.fp_status = 0x3800;
+        guest.x87_top = 7;
+        guest.x87_tag_abridged = 0x01;
+        guest.x87_precise_valid = 0x01;
+
+        let mut zeroed_x87 = Arm64EcContext::zeroed();
+        unsafe {
+            zeroed_x87.write_u32(crate::abi::CONTEXT_FLAGS, CONTEXT_AMD64_FLOATING_POINT);
+        }
+
+        import_context_with_eflags(&mut guest, &zeroed_x87, None, true);
+        assert_eq!(guest.fp_control, 0x037f);
+        assert_eq!(guest.fp_status, 0x3800);
+        assert_eq!(guest.x87_top, 7);
+        assert_eq!(guest.x87_tag_abridged, 0x01);
+        assert_eq!(guest.x87_precise_valid, 0x01);
+
+        let mut explicit_x87 = Arm64EcContext::zeroed();
+        unsafe {
+            explicit_x87.write_u32(crate::abi::CONTEXT_FLAGS, CONTEXT_AMD64_FLOATING_POINT);
+            explicit_x87.write_u16(CONTEXT_CONTROL_WORD, 0x027f);
+            explicit_x87.write_u16(CONTEXT_STATUS_WORD, 0x1000);
+            explicit_x87.write_u16(CONTEXT_TAG_WORD, 0x03);
+        }
+
+        import_context_with_eflags(&mut guest, &explicit_x87, None, true);
+        assert_eq!(guest.fp_control, 0x027f);
+        assert_eq!(guest.fp_status, 0x1000);
+        assert_eq!(guest.x87_top, 2);
+        assert_eq!(guest.x87_tag_abridged, 0x03);
+        assert_eq!(guest.x87_precise_valid, 0x03);
+    }
 }
 
 unsafe extern "system" {

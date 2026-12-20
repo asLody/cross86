@@ -258,7 +258,8 @@ impl ThreadState {
                 context.read_u64(CONTEXT_GPRS[4]) == rsp
                     && (context.read_u64(CONTEXT_RIP) == rip
                         || context.read_u64(CONTEXT_GPRS[10]) == rip)
-            });
+            })
+            || (ntdll::uses_wine_synchronous_notifications() && self.exceptions.has_frames());
         let resumed_guest_rip = Self::ensure_runner(&mut self.runner)
             .resolve_frontend_entry(unsafe { context.read_u64(CONTEXT_RIP) });
         self.finish_native_transfer(Some(resumed_guest_rip));
@@ -367,11 +368,13 @@ impl ThreadState {
         }
         if !self.import_redirected_continue() {
             let full_eflags = eflags_sideband::take_continue_eflags(cpu_area);
+            let preserve_x87 =
+                ntdll::uses_wine_synchronous_notifications() && self.exceptions.has_frames();
             context_bridge::import_context_with_eflags(
                 &mut self.context,
                 context,
                 full_eflags,
-                false,
+                preserve_x87,
             );
             if full_eflags.is_none() {
                 self.import_exception_resume();
