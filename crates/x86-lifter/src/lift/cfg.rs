@@ -540,6 +540,8 @@ mod tests {
             (&[0xcc][..], TrapKind::Breakpoint, 0x1001),
             (&[0xf1][..], TrapKind::Debug, 0x1001),
             (&[0x0f, 0x0b][..], TrapKind::InvalidOpcode, 0x1000),
+            (&[0x0f, 0x01, 0xc1][..], TrapKind::InvalidOpcode, 0x1000),
+            (&[0x0f, 0x01, 0xd9][..], TrapKind::InvalidOpcode, 0x1000),
         ] {
             let flow = decode_flow(GuestMode::X86_64, SoftwareInterruptAbi::Windows, bytes);
             assert!(matches!(

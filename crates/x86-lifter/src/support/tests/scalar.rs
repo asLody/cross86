@@ -363,6 +363,8 @@ fn classifies_scalar_and_control_families_exactly() {
         Code::Wrpkru,
         Code::Monitorq,
         Code::Mwait,
+        Code::Vmcall,
+        Code::Vmmcall,
     ] {
         assert_eq!(
             instruction_class(code),
