@@ -2641,6 +2641,30 @@ fn forward_invalid_target_is_compiled_as_a_trap() {
 }
 
 #[test]
+fn vmcall_and_vmmcall_compile_as_invalid_opcode_traps() {
+    for bytes in [
+        &[0x0f, 0x01, 0xc1][..], // vmcall
+        &[0x0f, 0x01, 0xd9][..], // vmmcall
+    ] {
+        let ir = lift(bytes);
+        assert!(matches!(
+            ir.block(ir.entry())
+                .and_then(|block| block.terminator())
+                .map(|terminator| terminator.kind()),
+            Some(aarch64_ir::TerminatorKind::Exit {
+                reason: aarch64_ir::ExitReason::Trap(aarch64_ir::TrapKind::InvalidOpcode),
+                ..
+            })
+        ));
+
+        let output = compile(bytes);
+        assert_eq!(output.instruction_count, 1);
+        assert!(!output.code_words().is_empty());
+        assert!(output.pending_links.is_empty());
+    }
+}
+
+#[test]
 fn call_continuation_uses_its_inline_external_entry() {
     let output = compile_multiblock(&[
         0x85, 0xc0, // test eax,eax

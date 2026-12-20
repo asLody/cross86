@@ -54,6 +54,8 @@ pub(super) fn classify(code: Code, operands: Operands<'_>) -> Option<InstClass> 
             | Code::Wrpkru
             | Code::Monitorq
             | Code::Mwait
+            | Code::Vmcall
+            | Code::Vmmcall
     ) {
         return Some(InstClass::Trap(aarch64_ir::TrapKind::InvalidOpcode));
     }
