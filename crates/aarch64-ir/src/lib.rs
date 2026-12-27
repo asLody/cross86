@@ -48,7 +48,8 @@ pub use op::{
     X87StoreOp, X87UnaryOp, X87WindowGuardOp,
 };
 pub use optimize::{
-    optimize, optimize_pooled, optimize_pooled_with_apflg, reuse_guest_addresses,
+    optimize, optimize_pooled, optimize_pooled_with_apflg, redirect_kuser_shared_data,
+    reuse_guest_addresses,
 };
 pub use pool::BufferPool;
 pub use printer::SuperBlockDisplay;

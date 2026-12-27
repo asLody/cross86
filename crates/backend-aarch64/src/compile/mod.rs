@@ -180,6 +180,14 @@ impl<'ctx> BlockCompiler<'ctx> {
                         | crate::HostFeatures::FLAGM2,
                 ),
             );
+            if let Some(mirror_base) = self
+                .context
+                .translation_options()
+                .runtime_capabilities
+                .kuser_shared_data_mirror
+            {
+                aarch64_ir::redirect_kuser_shared_data(&mut ir, mirror_base);
+            }
             let optimized_at = read_counter(timed);
             let guard = self.entry_guard(request, &decoded)?;
             let guard_words = guard.as_ref().map_or(0, self::abi::EntryGuard::word_count);

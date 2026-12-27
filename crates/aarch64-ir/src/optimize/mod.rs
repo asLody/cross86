@@ -15,7 +15,7 @@ use crate::SuperBlock;
 
 use crate::pool::BufferPool;
 use crate::superblock::hints;
-pub use guest_addresses::reuse_guest_addresses;
+pub use guest_addresses::{redirect_kuser_shared_data, reuse_guest_addresses};
 /// Canonicalizes and removes dead operations in place.
 pub fn optimize(superblock: &mut SuperBlock, precise_fault_flags: bool) {
     optimize_pooled(superblock, &BufferPool::default(), precise_fault_flags)
