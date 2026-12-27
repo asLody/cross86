@@ -1,7 +1,7 @@
 use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use runtime::context::GuestContextLayout;
 use runtime::ret_cache::{
@@ -345,15 +345,78 @@ fn ec_bitmap() -> Option<*const u64> {
     (!bitmap.is_null()).then_some(bitmap)
 }
 
+/// Non-zero under Wine on Darwin once pthread TSD slot 6 (`tpidrro_el0`) is
+/// verified to hold this thread's TEB. Always 0 on native Windows ARM64 and
+/// Linux Wine, where `x18` holds the TEB directly and `tpidrro_el0` does not
+/// point to a Darwin TSD array.
+#[unsafe(no_mangle)]
+pub static UseDarwinTebSlot6: AtomicU32 = AtomicU32::new(0);
+
+/// Called only after Wine's Darwin unix library (`cross86-arm64ec.so`) has been
+/// loaded, never on native Windows ARM64. Probes `tpidrro_el0` TSD slot 6 via
+/// `NtReadVirtualMemory` and verifies it matches the TEB (either `expected_teb`
+/// captured from `x18` before the syscall, or `NT_TIB.Self` if XNU already
+/// cleared `x18`) before switching `current_teb()` and `entry.S` off `x18`.
+pub fn enable_darwin_teb_if_valid(expected_teb: *mut c_void) -> bool {
+    const TEB_SELF_OFFSET: u64 = 0x30;
+    const DARWIN_TSD_TEB_SLOT_OFFSET: u64 = 6 * size_of::<usize>() as u64;
+
+    let tsd_raw: usize;
+    unsafe {
+        asm!(
+            "mrs {tsd}, tpidrro_el0",
+            tsd = out(reg) tsd_raw,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let tsd = (tsd_raw & !7_usize) as u64;
+    if tsd == 0 {
+        return false;
+    }
+    let mut slot_bytes = [0_u8; size_of::<u64>()];
+    if ntdll::read_memory(tsd.wrapping_add(DARWIN_TSD_TEB_SLOT_OFFSET), &mut slot_bytes).is_err() {
+        return false;
+    }
+    let candidate = u64::from_le_bytes(slot_bytes);
+    if candidate == 0 {
+        return false;
+    }
+    let valid = if !expected_teb.is_null() {
+        candidate == expected_teb as u64
+    } else {
+        let mut self_bytes = [0_u8; size_of::<u64>()];
+        ntdll::read_memory(candidate.wrapping_add(TEB_SELF_OFFSET), &mut self_bytes).is_ok()
+            && u64::from_le_bytes(self_bytes) == candidate
+    };
+    if valid {
+        UseDarwinTebSlot6.store(1, Ordering::Release);
+    }
+    valid
+}
+
 #[inline(always)]
 pub fn current_teb() -> *mut c_void {
     let teb: *mut c_void;
-    unsafe {
-        asm!(
-            "mov {teb}, x18",
-            teb = out(reg) teb,
-            options(nomem, nostack, preserves_flags)
-        );
+    if UseDarwinTebSlot6.load(Ordering::Relaxed) != 0 {
+        unsafe {
+            // Wine on Darwin stores the TEB in pthread TSD slot 6
+            // (`tpidrro_el0`) because XNU clears `x18` on kernel transitions.
+            asm!(
+                "mrs {teb}, tpidrro_el0",
+                "and {teb}, {teb}, #-8",
+                "ldr {teb}, [{teb}, #0x30]",
+                teb = out(reg) teb,
+                options(readonly, nostack, preserves_flags)
+            );
+        }
+    } else {
+        unsafe {
+            asm!(
+                "mov {teb}, x18",
+                teb = out(reg) teb,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
     }
     teb
 }

@@ -28,6 +28,7 @@ const CALLRET_SP_REGISTER: usize = 17;
 const GUEST_RSP_REGISTER: usize = 23;
 const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 const PAGE_BYTES: u64 = 4096;
+const FAULT_RESOLUTION_SPINS: usize = 1 << 20;
 
 struct NativeMachineState<'a> {
     context: &'a Arm64Context,
@@ -136,6 +137,7 @@ unsafe fn reset_inner(
     } else {
         HostFaultKind::Access
     };
+    let mut busy_spins: usize = 0;
     let state_pc = loop {
         let action = process.backend.resolve_fault(
             native.pc,
@@ -172,7 +174,13 @@ unsafe fn reset_inner(
                 );
                 break Some(state_pc);
             }
-            FaultAction::Busy => spin_loop(),
+            FaultAction::Busy => {
+                busy_spins = busy_spins.saturating_add(1);
+                if busy_spins >= FAULT_RESOLUTION_SPINS {
+                    break None;
+                }
+                spin_loop();
+            }
             FaultAction::Unhandled => {
                 if fault_kind == HostFaultKind::Alignment
                     && let Some(instruction) = read_host_instruction(native.pc)

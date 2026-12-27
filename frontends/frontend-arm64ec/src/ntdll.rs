@@ -1331,6 +1331,7 @@ fn load_wine_unix_lib(module: *mut c_void, exports: &ExportDirectory) {
     if unix_call.is_null() {
         return;
     }
+    let expected_teb = crate::abi::current_teb();
     let mut handle = 0_u64;
     let status = unsafe {
         NtQueryVirtualMemory(
@@ -1348,6 +1349,7 @@ fn load_wine_unix_lib(module: *mut c_void, exports: &ExportDirectory) {
     }
     WineUnixCallDispatcher.store(unix_call, Ordering::Release);
     WINE_UNIX_LIB.store(handle, Ordering::Release);
+    crate::abi::enable_darwin_teb_if_valid(expected_teb);
 }
 
 /// Returns false when no unix library is loaded and the call did not run.
