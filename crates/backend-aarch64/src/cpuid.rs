@@ -14,6 +14,8 @@ const VENDOR_INTEL: [u32; 3] = [0x756E_6547, 0x4965_6E69, 0x6C65_746E]; // "Genu
 const FAMILY_IDENTIFIER: u32 = 1 | (6 << 4) | (6 << 8) | (0xA << 16);
 
 const CACHELINE_SIZE: u32 = 64;
+const DEFAULT_BASE_FREQ_MHZ: u32 = TscClock::DEFAULT_GUEST_HZ / 1_000_000;
+const DEFAULT_BUS_FREQ_MHZ: u32 = 100;
 
 const BRAND_STRING: &[u8; 48] = b"cross86 Virtual CPU                             ";
 const HYPERVISOR_SIG: &[u8; 12] = b"CRS86CRS86\x00\x00";
@@ -292,6 +294,7 @@ impl CpuidTable {
             0x07 => self.function_07h(leaf),
             0x0D => self.function_0dh(leaf),
             0x15 => self.function_15h(),
+            0x16 => self.function_16h(),
             0x4000_0000 => self.function_4000_0000h(),
             0x4000_0001 => self.function_4000_0001h(leaf),
             0x8000_0000 => self.function_8000_0000h(),
@@ -430,7 +433,7 @@ impl CpuidTable {
             3 => CpuidResult {
                 eax: 3 | (3 << 5) | (1 << 8) | (shared_cores << 14) | (package_cores << 26),
                 ebx: 63 | (7 << 22),
-                ecx: 0x4000,
+                ecx: 0x3FFF,
                 edx: 1 << 2,
             },
             _ => CpuidResult::default(),
@@ -520,6 +523,23 @@ impl CpuidTable {
             eax: self.tsc.cpuid_denominator,
             ebx: self.tsc.cpuid_numerator,
             ecx: self.tsc.counter_hz,
+            edx: 0,
+        }
+    }
+
+    fn function_16h(&self) -> CpuidResult {
+        let base_mhz = if self.tsc.has_cpuid_leaf() {
+            let hz = (u64::from(self.tsc.counter_hz) * u64::from(self.tsc.cpuid_numerator))
+                / u64::from(self.tsc.cpuid_denominator);
+            let mhz = (hz / 1_000_000).min(u64::from(u16::MAX)) as u32;
+            if mhz > 0 { mhz } else { DEFAULT_BASE_FREQ_MHZ }
+        } else {
+            DEFAULT_BASE_FREQ_MHZ
+        };
+        CpuidResult {
+            eax: base_mhz,
+            ebx: base_mhz,
+            ecx: DEFAULT_BUS_FREQ_MHZ,
             edx: 0,
         }
     }
@@ -736,6 +756,73 @@ mod tests {
         assert_eq!(r.eax, 1);
         assert_eq!(r.ebx, 1);
         assert_eq!(r.ecx, 24_000_000);
+    }
+
+    #[test]
+    fn leaf_0_advertises_leaf_16() {
+        let table = default_table();
+        assert!(table.run(0x00, 0).eax >= 0x16);
+    }
+
+    #[test]
+    fn leaf_16_reports_frequency_from_tsc_clock() {
+        let cases = [
+            (
+                TscClock::calibrated(24_000_000, TscClock::DEFAULT_GUEST_HZ),
+                1000,
+            ),
+            (
+                TscClock::scaled_minimum(24_000_000, TscClock::DEFAULT_GUEST_HZ),
+                1536,
+            ),
+            (TscClock::from_cpuid_ratio(24_000_000, 1, 200), 4800),
+            (TscClock::raw(), DEFAULT_BASE_FREQ_MHZ),
+            (
+                TscClock::from_cpuid_ratio(500_000, 1, 1),
+                DEFAULT_BASE_FREQ_MHZ,
+            ),
+            (
+                TscClock::from_cpuid_ratio(u32::MAX, 1, u32::MAX),
+                u32::from(u16::MAX),
+            ),
+        ];
+
+        for (tsc, expected_mhz) in cases {
+            let table = CpuidTable::new(HostFeatures::empty(), 1, tsc);
+            let r = table.run(0x16, 0);
+            assert_eq!(r.eax, expected_mhz, "tsc={tsc:?}");
+            assert_eq!(r.ebx, expected_mhz, "tsc={tsc:?}");
+            assert_eq!(r.ecx, DEFAULT_BUS_FREQ_MHZ, "tsc={tsc:?}");
+            assert_eq!(r.edx, 0, "tsc={tsc:?}");
+            assert_eq!(r.eax >> 16, 0);
+            assert_eq!(r.ebx >> 16, 0);
+            assert_eq!(r.ecx >> 16, 0);
+            assert!(r.eax > 0 && r.ebx >= r.eax && r.ecx > 0);
+        }
+    }
+
+    #[test]
+    fn leaf_4_subleaf_3_l3_cache_parameters_are_valid() {
+        let table = default_table();
+        let l3 = table.run(0x04, 3);
+        let line_size = (l3.ebx & 0xfff) + 1;
+        let partitions = ((l3.ebx >> 12) & 0x3ff) + 1;
+        let ways = ((l3.ebx >> 22) & 0x3ff) + 1;
+        let sets = l3.ecx + 1;
+        let total_bytes =
+            u64::from(ways) * u64::from(partitions) * u64::from(line_size) * u64::from(sets);
+
+        assert_eq!(line_size, CACHELINE_SIZE);
+        assert_eq!(partitions, 1);
+        assert_eq!(ways, 8);
+        assert_eq!(sets, 0x4000);
+        assert!(sets.is_power_of_two());
+        assert!(total_bytes.is_power_of_two());
+        assert_eq!(total_bytes, 8 * 1024 * 1024);
+
+        let ext6 = table.run(0x8000_0006, 0);
+        assert_eq!(ext6.edx & 0xff, line_size);
+        assert_eq!(u64::from(ext6.edx >> 18) * 512 * 1024, total_bytes);
     }
 
     #[test]
