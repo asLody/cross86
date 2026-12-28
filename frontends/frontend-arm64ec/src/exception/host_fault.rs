@@ -28,7 +28,13 @@ const CALLRET_SP_REGISTER: usize = 17;
 const GUEST_RSP_REGISTER: usize = 23;
 const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 const PAGE_BYTES: u64 = 4096;
+const FAULT_RESOLUTION_FAST_SPINS: usize = 512;
+const FAULT_RESOLUTION_YIELD_STRIDE: usize = 64;
 const FAULT_RESOLUTION_SPINS: usize = 1 << 20;
+
+const fn should_yield_busy_spin(spins: usize) -> bool {
+    spins >= FAULT_RESOLUTION_FAST_SPINS && spins.is_multiple_of(FAULT_RESOLUTION_YIELD_STRIDE)
+}
 
 struct NativeMachineState<'a> {
     context: &'a Arm64Context,
@@ -177,9 +183,25 @@ unsafe fn reset_inner(
             FaultAction::Busy => {
                 busy_spins = busy_spins.saturating_add(1);
                 if busy_spins >= FAULT_RESOLUTION_SPINS {
+                    crate::perf_map::log_transfer_event(
+                        b"host_fault_busy_timeout",
+                        &[
+                            native.pc,
+                            busy_spins as u64,
+                            exception.exception_code as u64,
+                            exception.exception_address as u64,
+                            exception.exception_information[0] as u64,
+                            exception.exception_information[1] as u64,
+                        ],
+                    );
+                    ntdll::debug_print("host_fault: FaultAction::Busy spin limit exhausted");
                     break None;
                 }
-                spin_loop();
+                if should_yield_busy_spin(busy_spins) {
+                    ntdll::delay(0);
+                } else {
+                    spin_loop();
+                }
             }
             FaultAction::Unhandled => {
                 if fault_kind == HostFaultKind::Alignment
@@ -506,5 +528,17 @@ mod tests {
         exception.exception_flags = 0;
         exception.exception_code = STATUS_GUARD_PAGE_VIOLATION;
         assert_eq!(native_write_address(&exception), None);
+    }
+
+    #[test]
+    fn busy_fault_backoff_spins_briefly_then_yields_periodically() {
+        for spins in 0..FAULT_RESOLUTION_FAST_SPINS {
+            assert!(!should_yield_busy_spin(spins));
+        }
+        assert!(should_yield_busy_spin(FAULT_RESOLUTION_FAST_SPINS));
+        assert!(!should_yield_busy_spin(FAULT_RESOLUTION_FAST_SPINS + 1));
+        assert!(should_yield_busy_spin(
+            FAULT_RESOLUTION_FAST_SPINS + FAULT_RESOLUTION_YIELD_STRIDE
+        ));
     }
 }
