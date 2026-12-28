@@ -174,11 +174,7 @@ pub(crate) fn try_handle_syscall(context: &mut GuestContext, next_rip: u64) -> b
     if query_id == 0 {
         log_query_event(b"vq_no_id", context, &[number]);
     } else if crate::perf_map::transfer_log_enabled()
-        && OTHER_SYSCALL_LOG_BUDGET
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
-                budget.checked_sub(1)
-            })
-            .is_ok()
+        && take_log_budget(&OTHER_SYSCALL_LOG_BUDGET)
     {
         log_query_event(b"vq_other", context, &[query_id, number]);
     }
@@ -435,16 +431,24 @@ fn finish_syscall(context: &mut GuestContext, status: i32, next_rip: u64) {
     context.rip = next_rip;
 }
 
+fn take_log_budget(counter: &AtomicU32) -> bool {
+    let mut budget = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = budget.checked_sub(1) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(budget, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => budget = actual,
+        }
+    }
+}
+
 fn log_query_event(event: &[u8], context: &GuestContext, extra: &[u64]) {
     if !crate::perf_map::transfer_log_enabled() {
         return;
     }
-    if QUERY_LOG_BUDGET
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
-            budget.checked_sub(1)
-        })
-        .is_err()
-    {
+    if !take_log_budget(&QUERY_LOG_BUDGET) {
         return;
     }
     let mut values = [

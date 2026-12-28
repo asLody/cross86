@@ -1475,7 +1475,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                         code_start,
                     ) {
                         Ok(state) => state,
-                        Err(error) if guest_rip != self.request.guest_rip => {
+                        Err(_) if guest_rip != self.request.guest_rip => {
                             self.instructions.truncate(instruction_start);
                             self.code.truncate(code_start);
                             self.reject(guest_rip);
@@ -1539,7 +1539,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                         partial = Some(next);
                         continue 'window;
                     }
-                    Err(error) if guest_rip != self.request.guest_rip => {
+                    Err(_) if guest_rip != self.request.guest_rip => {
                         self.instructions.truncate(instruction_start);
                         if let Some(cs) = code_start {
                             self.code.truncate(cs);

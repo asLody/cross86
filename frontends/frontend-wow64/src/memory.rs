@@ -650,7 +650,7 @@ fn parse_pe32_volatile_tables(
         return None;
     }
     let mut accesses = Vec::with_capacity(access_bytes.len() / 4);
-    for chunk in access_bytes.chunks_exact(4) {
+    for chunk in access_bytes.as_chunks::<4>().0 {
         let rva = u64::from(u32_at(chunk, 0));
         if rva >= image_size
             || accesses
@@ -662,7 +662,7 @@ fn parse_pe32_volatile_tables(
         accesses.push(mapping_start + rva);
     }
     let mut valid_ranges = Vec::with_capacity(range_bytes.len() / 8);
-    for chunk in range_bytes.chunks_exact(8) {
+    for chunk in range_bytes.as_chunks::<8>().0 {
         let start_rva = u64::from(u32_at(chunk, 0));
         let size = u64::from(u32_at(chunk, 4));
         let end_rva = start_rva.checked_add(size)?;
@@ -929,7 +929,7 @@ fn parse_pe32_module(mapping: AddressRange) -> ModuleMetadata {
         };
     }
     let mut ranges = Vec::new();
-    for section in raw_sections.chunks_exact(IMAGE_SECTION_HEADER_SIZE) {
+    for section in raw_sections.as_chunks::<IMAGE_SECTION_HEADER_SIZE>().0 {
         if u32_at(section, 36) & IMAGE_SCN_MEM_WRITE != 0 {
             continue;
         }

@@ -1695,7 +1695,7 @@ impl LinuxSyscallDispatcher {
             GUEST_SIG_DFL => libc::SIG_DFL,
             GUEST_SIG_IGN => libc::SIG_IGN,
             _ => crate::fault::host_async_signal_handler as *const () as usize,
-        } as usize;
+        };
         let mut sa_flags = 0_u64;
         if guest_action.handler > GUEST_SIG_IGN {
             // Host syscalls must break out on guest-delivered signals so the
@@ -2847,7 +2847,7 @@ impl LinuxSyscallDispatcher {
             .map_err(map_frontend_memory_error)?;
 
         let mut program = Vec::with_capacity(len);
-        for instruction in bytes.chunks_exact(8) {
+        for instruction in bytes.as_chunks::<8>().0 {
             program.push(SockFilter {
                 code: u16::from_le_bytes([instruction[0], instruction[1]]),
                 jt: instruction[2],

@@ -353,8 +353,8 @@ pub(crate) fn read_u32_args<const N: usize>(args_addr: u64) -> Option<[u32; N]> 
     let slice = raw.get_mut(..byte_len)?;
     ntdll::read_memory(args_addr, slice).ok()?;
     let mut args = [0_u32; N];
-    for (slot, chunk) in args.iter_mut().zip(slice.chunks_exact(4)) {
-        *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (slot, chunk) in args.iter_mut().zip(slice.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
     }
     Some(args)
 }
@@ -406,7 +406,7 @@ fn patch_system_info_ex(class: u32, out_ptr: u32, out_len: u32, ret_len_ptr: u32
 /// = `0x000c`) and trailing caller buffer bytes after the terminator are never modified.
 fn rewrite_supported_architectures(buffer: &mut [u8]) -> bool {
     let mut changed = false;
-    for record in buffer.chunks_exact_mut(4) {
+    for record in buffer.as_chunks_mut::<4>().0 {
         let machine = u16::from_le_bytes([record[0], record[1]]);
         if machine == 0 {
             break;

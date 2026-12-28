@@ -1425,10 +1425,8 @@ impl<'a> BlockBuilder<'a, Open> {
                     hint |= hints::YMM_HIGH;
                 }
             }
-            Opcode::ReadState => {
-                if (aux & !0xf) == 0x200 {
-                    hint |= hints::YMM_HIGH;
-                }
+            Opcode::ReadState if (aux & !0xf) == 0x200 => {
+                hint |= hints::YMM_HIGH;
             }
             _ => {}
         }

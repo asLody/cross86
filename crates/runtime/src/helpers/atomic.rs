@@ -252,10 +252,19 @@ fn emulate_split(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option
         let Some(new) = update.desired(old, mask) else {
             // Only an uncoordinated native writer can invalidate a match here.
             if let AtomicUpdate::CompareExchange { replacement, .. } = update {
-                let _ = low.fetch_update(Ordering::SeqCst, Ordering::Acquire, |current| {
-                    (current & low_mask == replacement << shift)
-                        .then_some((current & !low_mask) | (lo & low_mask))
-                });
+                let mut current = low.load(Ordering::Acquire);
+                while current & low_mask == replacement << shift {
+                    let restored = (current & !low_mask) | (lo & low_mask);
+                    match low.compare_exchange_weak(
+                        current,
+                        restored,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
+                }
             }
             return Some(old);
         };
