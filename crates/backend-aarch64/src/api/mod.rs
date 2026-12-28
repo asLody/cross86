@@ -98,12 +98,12 @@ impl CacheNamespaces {
     fn new(ctx: &BackendContext, build: &str) -> Self {
         let options_key = ctx.translation_options().encode_cache_key();
         let registers = ctx.register_constraints();
-        let mut key = [0_u8; 56];
-        key[0..40].copy_from_slice(&options_key);
-        key[40..44].copy_from_slice(&registers.gpr_mask().to_le_bytes());
-        key[44..48].copy_from_slice(&registers.vector_mask().to_le_bytes());
-        key[48..52].copy_from_slice(&registers.scratch_gpr_mask().to_le_bytes());
-        key[52..56].copy_from_slice(&registers.scratch_vector_mask().to_le_bytes());
+        let mut key = [0_u8; 64];
+        key[0..48].copy_from_slice(&options_key);
+        key[48..52].copy_from_slice(&registers.gpr_mask().to_le_bytes());
+        key[52..56].copy_from_slice(&registers.vector_mask().to_le_bytes());
+        key[56..60].copy_from_slice(&registers.scratch_gpr_mask().to_le_bytes());
+        key[60..64].copy_from_slice(&registers.scratch_vector_mask().to_le_bytes());
         let engine_build = Digest::hash(build.as_bytes());
         let backend_abi = Digest::hash(b"cross86-aarch64-artifact-v5");
         let config_profile = Digest::hash(&key);

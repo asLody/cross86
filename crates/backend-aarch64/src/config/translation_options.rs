@@ -308,6 +308,14 @@ pub struct RuntimeCapabilities {
     pub dynamic_unaligned_tso_patches: bool,
     /// The runtime consumes cooperative interrupt polls at what closes a loop.
     pub interrupt_polling: bool,
+    /// Optional base address of a readable host mirror for `KUSER_SHARED_DATA`
+    /// (`0x7ffe_0000..0x7ffe_1000`).
+    ///
+    /// Defaults to `None`, leaving accesses at `0x7ffe_0000..0x7ffe_1000`
+    /// untouched. Only set this when the host runtime guarantees the entire
+    /// 4 KiB mirror page is mapped and readable (never on native Windows ARM64
+    /// or Linux).
+    pub kuser_shared_data_mirror: Option<u64>,
 }
 
 impl RuntimeCapabilities {
@@ -318,6 +326,7 @@ impl RuntimeCapabilities {
             callret_guard_pages: false,
             dynamic_unaligned_tso_patches: true,
             interrupt_polling: false,
+            kuser_shared_data_mirror: None,
         }
     }
 }
@@ -420,9 +429,9 @@ impl TranslationOptions {
     }
 
     #[must_use]
-    pub fn encode_cache_key(&self) -> [u8; 40] {
-        let mut bytes = [0_u8; 40];
-        bytes[0..6].copy_from_slice(b"c86op2");
+    pub fn encode_cache_key(&self) -> [u8; 48] {
+        let mut bytes = [0_u8; 48];
+        bytes[0..6].copy_from_slice(b"c86op3");
         bytes[6] = self.tso_mode as u8;
         bytes[7] = u8::from(self.use_hardware_tso) | (u8::from(self.use_hardware_apflg) << 1);
         bytes[8] = self.vector_tso_mode as u8;
@@ -438,11 +447,19 @@ impl TranslationOptions {
         bytes[34] = self.guest_abi.string_faults as u8;
         bytes[35] = u8::from(self.runtime_capabilities.callret_guard_pages)
             | (u8::from(self.runtime_capabilities.dynamic_unaligned_tso_patches) << 1)
-            | (u8::from(self.runtime_capabilities.interrupt_polling) << 2);
+            | (u8::from(self.runtime_capabilities.interrupt_polling) << 2)
+            | (u8::from(self.runtime_capabilities.kuser_shared_data_mirror.is_some()) << 3);
         bytes[36] = u8::from(self.experimental_codegen.cross_instruction_memory_fusion);
         bytes[37] = u8::from(self.semantics.precise_faults);
         bytes[38] = u8::from(self.semantics.reproduce_imul_parity);
         bytes[39] = self.semantics.x87_exceptions as u8;
+        bytes[40..48].copy_from_slice(
+            &self
+                .runtime_capabilities
+                .kuser_shared_data_mirror
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
         bytes
     }
 
@@ -646,5 +663,20 @@ mod tests {
         let raw = TscClock::for_host_counter(24_000_000, false, false);
         assert_eq!(raw, TscClock::raw());
         assert!(!raw.has_cpuid_leaf());
+    }
+
+    #[test]
+    fn kuser_shared_data_mirror_defaults_to_none_and_updates_cache_key() {
+        let default = TranslationOptions::default();
+        assert_eq!(RuntimeCapabilities::default().kuser_shared_data_mirror, None);
+        assert_eq!(default.runtime_capabilities.kuser_shared_data_mirror, None);
+
+        let mut mirror_a = default;
+        mirror_a.runtime_capabilities.kuser_shared_data_mirror = Some(0x1_7ffe_0000);
+        let mut mirror_b = default;
+        mirror_b.runtime_capabilities.kuser_shared_data_mirror = Some(0x2_7ffe_0000);
+
+        assert_ne!(default.encode_cache_key(), mirror_a.encode_cache_key());
+        assert_ne!(mirror_a.encode_cache_key(), mirror_b.encode_cache_key());
     }
 }

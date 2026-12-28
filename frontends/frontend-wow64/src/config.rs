@@ -37,6 +37,7 @@ fn platform_defaults() -> ProcessConfig {
                 dynamic_unaligned_tso_patches: true,
                 interrupt_polling: true,
                 callret_guard_pages: true,
+                kuser_shared_data_mirror: None,
             },
             guest_abi: backend_aarch64::GuestAbiOptions {
                 software_interrupt: SoftwareInterruptAbi::Windows,

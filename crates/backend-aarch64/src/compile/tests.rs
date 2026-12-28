@@ -1165,6 +1165,161 @@ fn cache_artifact_relocates_code_and_metadata_together() {
 }
 
 #[test]
+fn kuser_shared_data_guest_address_redirect_survives_relocatable_cache_roundtrip() {
+    use core::sync::atomic::AtomicBool;
+    use crate::api::{CompileObserver, CompileRecord};
+
+    #[derive(Debug)]
+    struct RedirectObserver {
+        mirror_addr: u64,
+        saw_redirected_immediate: AtomicBool,
+        saw_guest_address_in_mirror: AtomicBool,
+    }
+
+    impl CompileObserver for RedirectObserver {
+        fn compiled(&self, record: CompileRecord<'_>) {
+            for (inst, instruction) in record.ir.instructions() {
+                if instruction.aux() == self.mirror_addr {
+                    match instruction.opcode() {
+                        Opcode::Immediate => {
+                            let value_id = record.ir.result_id(inst, 0).unwrap();
+                            let value = record.ir.value(value_id).unwrap();
+                            assert!(value.is_immediate());
+                            assert!(!value.is_guest_address());
+                            self.saw_redirected_immediate.store(true, Ordering::Relaxed);
+                        }
+                        Opcode::GuestAddress => {
+                            self.saw_guest_address_in_mirror
+                                .store(true, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    const RIP: u64 = 0x7ffd_f000;
+    const KUSER_ADDR: u64 = 0x7ffe_0308;
+    const MIRROR_BASE: u64 = 0x0000_1234_5678_0000;
+    const MIRROR_ADDR: u64 = MIRROR_BASE + 0x308;
+
+    // mov eax, [rip + 0x1302] (effective guest address 0x7ffe_0308); ud2
+    let bytes = [0x8b, 0x05, 0x02, 0x13, 0x00, 0x00, 0x0f, 0x0b];
+    let code = Code {
+        rip: RIP,
+        bytes: &bytes,
+    };
+
+    // Confirm the unredirected lift actually produces Opcode::GuestAddress for
+    // the RIP-relative KUSER_SHARED_DATA access.
+    let baseline = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let lifted = baseline
+        .compiler()
+        .lift(CompileRequest::new(RIP), &code)
+        .unwrap();
+    assert!(lifted.instructions().any(|(_, instruction)| {
+        instruction.opcode() == Opcode::GuestAddress && instruction.aux() == KUSER_ADDR
+    }));
+
+    let mut options = TranslationOptions::default();
+    options.runtime_capabilities.kuser_shared_data_mirror = Some(MIRROR_BASE);
+    let observer = Arc::new(RedirectObserver {
+        mirror_addr: MIRROR_ADDR,
+        saw_redirected_immediate: AtomicBool::new(false),
+        saw_guest_address_in_mirror: AtomicBool::new(false),
+    });
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        options,
+        runtime::platform::native_platform(),
+    )
+    .with_compile_observer(Arc::clone(&observer) as Arc<dyn CompileObserver>);
+
+    let output = backend
+        .compiler()
+        .compile_cacheable_in(
+            CompileRequest::new(RIP),
+            &code,
+            TranslationContext::BASELINE,
+            runtime::artifact_cache::ArtifactRequirements::ALL,
+        )
+        .unwrap();
+
+    assert!(observer.saw_redirected_immediate.load(Ordering::Relaxed));
+    assert!(!observer.saw_guest_address_in_mirror.load(Ordering::Relaxed));
+    assert!(output.guest_address_relocations().iter().all(|entry| {
+        !(MIRROR_BASE..MIRROR_BASE + 0x1000).contains(&entry.guest_address)
+            && !(0x7ffe_0000..0x7ffe_1000).contains(&entry.guest_address)
+    }));
+
+    let image_id = CodeImageId::new([0x4b; CodeImageId::LEN]);
+    let original_image = CodeImage::new(image_id, 0x7ffd_f000, 0x7ffe_0000).unwrap();
+    let rebased_image = CodeImage::new(image_id, 0x1_0000_0000, 0x1_0000_1000).unwrap();
+    let encoded = output
+        .encode_cache_artifact(original_image)
+        .unwrap_or_else(|error| panic!("artifact encode failed: {error}"));
+    let decoded =
+        super::output::Aarch64CompileOutput::decode_cache_artifact(&encoded, rebased_image)
+            .unwrap_or_else(|error| panic!("artifact decode failed: {error}"));
+
+    assert_eq!(decoded.code_words().len(), output.code_words().len());
+    // Every word modified by relocation must belong to a non-mirror guest
+    // address slot; the redirected mirror address immediate must remain exact.
+    let mut relocated_word = vec![false; output.code_words().len()];
+    for relocation in output.guest_address_relocations() {
+        let start = relocation.word_offset as usize;
+        for slot in &mut relocated_word[start..start + 4] {
+            *slot = true;
+        }
+    }
+    for (idx, (&before, &after)) in output
+        .code_words()
+        .iter()
+        .zip(decoded.code_words())
+        .enumerate()
+    {
+        if !relocated_word[idx] {
+            assert_eq!(before, after, "non-relocated word {idx} changed on rebase");
+        }
+    }
+
+    // Confirm the exact mirror address is materialized in the decoded image
+    // (either as movz/movk lanes or as a 64-bit literal pool entry).
+    let contains_mirror_mov = decoded.code_words().windows(3).any(|w| {
+        let decode_mov = |word: u32| -> Option<(u8, u64, u32, bool)> {
+            let opc = (word >> 29) & 0b11;
+            let fixed = (word >> 23) & 0x3f;
+            if fixed != 0b100101 || !matches!(opc, 0b10 | 0b11) {
+                return None;
+            }
+            let hw = (word >> 21) & 0b11;
+            let imm16 = u64::from((word >> 5) & 0xffff);
+            let rd = (word & 0x1f) as u8;
+            Some((rd, imm16 << (hw * 16), hw, opc == 0b10))
+        };
+        let (Some((r0, v0, _, true)), Some((r1, v1, _, false)), Some((r2, v2, _, false))) =
+            (decode_mov(w[0]), decode_mov(w[1]), decode_mov(w[2]))
+        else {
+            return false;
+        };
+        r0 == r1 && r1 == r2 && (v0 | v1 | v2) == MIRROR_ADDR
+    });
+    let contains_mirror_literal = decoded
+        .code_words()
+        .windows(2)
+        .any(|w| (u64::from(w[0]) | (u64::from(w[1]) << 32)) == MIRROR_ADDR);
+    assert!(
+        contains_mirror_mov || contains_mirror_literal,
+        "decoded rebased code must retain exact mirror address {MIRROR_ADDR:#x}"
+    );
+}
+
+#[test]
 fn memory_accesses_do_not_emit_canonicality_branches() {
     let bytes = [
         0x48, 0x89, 0x18, // mov [rax],rbx
