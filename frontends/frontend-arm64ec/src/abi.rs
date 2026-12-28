@@ -1,7 +1,7 @@
 use core::arch::asm;
 use core::ffi::c_void;
-use core::mem::{offset_of, size_of};
-use core::sync::atomic::AtomicUsize;
+use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use runtime::context::GuestContextLayout;
 use runtime::ret_cache::{
@@ -345,24 +345,139 @@ fn ec_bitmap() -> Option<*const u64> {
     (!bitmap.is_null()).then_some(bitmap)
 }
 
+/// Cache-line-aligned 32-bit atomic wrapper keeping the underlying `u32` at
+/// offset 0 so assembly (`adrp` + `:lo12:`) loads it directly without false
+/// sharing against adjacent mutable `.bss` statics.
+#[repr(C, align(64))]
+pub struct CacheAlignedAtomicU32 {
+    value: AtomicU32,
+}
+
+impl CacheAlignedAtomicU32 {
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        Self {
+            value: AtomicU32::new(value),
+        }
+    }
+
+    #[inline(always)]
+    pub fn load(&self, ordering: Ordering) -> u32 {
+        self.value.load(ordering)
+    }
+
+    #[inline(always)]
+    pub fn store(&self, value: u32, ordering: Ordering) {
+        self.value.store(value, ordering);
+    }
+}
+
+/// Non-zero under Wine on Darwin once pthread TSD slot 6 (`tpidrro_el0`) is
+/// verified to hold this thread's TEB. Always 0 on native Windows ARM64 and
+/// Linux Wine, where `x18` holds the TEB directly and `tpidrro_el0` does not
+/// point to a Darwin TSD array.
+#[unsafe(no_mangle)]
+pub static UseDarwinTebSlot6: CacheAlignedAtomicU32 = CacheAlignedAtomicU32::new(0);
+
+const DARWIN_TEB_SELF_OFFSET: u64 = 0x30;
+const DARWIN_TEB_ALIGN: u64 = 0x1000;
+
+fn validate_darwin_teb_candidate(
+    expected_teb: u64,
+    candidate: u64,
+    read_self_ptr: impl FnOnce(u64) -> Option<u64>,
+) -> bool {
+    if candidate == 0 {
+        return false;
+    }
+    if expected_teb != 0 {
+        return candidate == expected_teb;
+    }
+    if !candidate.is_multiple_of(DARWIN_TEB_ALIGN) {
+        return false;
+    }
+    let Some(self_addr) = candidate.checked_add(DARWIN_TEB_SELF_OFFSET) else {
+        return false;
+    };
+    read_self_ptr(self_addr) == Some(candidate)
+}
+
+/// Called only after Wine's Darwin unix library (`cross86-arm64ec.so`) has been
+/// loaded, never on native Windows ARM64. Probes `tpidrro_el0` TSD slot 6 via
+/// `NtReadVirtualMemory` and verifies it matches the TEB (either `expected_teb`
+/// captured from `x18` before the syscall, or page-aligned `NT_TIB.Self` if
+/// XNU already cleared `x18`) before switching `current_teb()` and `entry.S`
+/// off `x18`.
+pub fn enable_darwin_teb_if_valid(expected_teb: *mut c_void) -> bool {
+    const DARWIN_TSD_TEB_SLOT_OFFSET: u64 = 6 * size_of::<usize>() as u64;
+
+    let tsd_raw: usize;
+    unsafe {
+        asm!(
+            "mrs {tsd}, tpidrro_el0",
+            tsd = out(reg) tsd_raw,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let tsd = (tsd_raw & !7_usize) as u64;
+    if tsd == 0 {
+        return false;
+    }
+    let Some(slot_addr) = tsd.checked_add(DARWIN_TSD_TEB_SLOT_OFFSET) else {
+        return false;
+    };
+    let mut slot_bytes = [0_u8; size_of::<u64>()];
+    if ntdll::read_memory(slot_addr, &mut slot_bytes).is_err() {
+        return false;
+    }
+    let candidate = u64::from_le_bytes(slot_bytes);
+    let valid = validate_darwin_teb_candidate(expected_teb as u64, candidate, |self_addr| {
+        let mut self_bytes = [0_u8; size_of::<u64>()];
+        ntdll::read_memory(self_addr, &mut self_bytes)
+            .ok()
+            .map(|()| u64::from_le_bytes(self_bytes))
+    });
+    if valid {
+        UseDarwinTebSlot6.store(1, Ordering::Release);
+    }
+    valid
+}
+
 #[inline(always)]
 pub fn current_teb() -> *mut c_void {
     let teb: *mut c_void;
-    unsafe {
-        asm!(
-            "mov {teb}, x18",
-            teb = out(reg) teb,
-            options(nomem, nostack, preserves_flags)
-        );
+    if UseDarwinTebSlot6.load(Ordering::Relaxed) != 0 {
+        unsafe {
+            // Wine on Darwin stores the TEB in pthread TSD slot 6
+            // (`tpidrro_el0`) because XNU clears `x18` on kernel transitions.
+            asm!(
+                "mrs {teb}, tpidrro_el0",
+                "and {teb}, {teb}, #-8",
+                "ldr {teb}, [{teb}, #0x30]",
+                teb = out(reg) teb,
+                options(readonly, nostack, preserves_flags)
+            );
+        }
+    } else {
+        unsafe {
+            asm!(
+                "mov {teb}, x18",
+                teb = out(reg) teb,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
     }
     teb
 }
 
 #[inline(always)]
 pub fn current_peb() -> *mut c_void {
+    let teb = current_teb();
+    if teb.is_null() {
+        return core::ptr::null_mut();
+    }
     unsafe {
-        current_teb()
-            .cast::<u8>()
+        teb.cast::<u8>()
             .add(TEB_PEB_OFFSET)
             .cast::<*mut c_void>()
             .read()
@@ -371,9 +486,12 @@ pub fn current_peb() -> *mut c_void {
 
 #[inline(always)]
 pub fn current_cpu_area() -> *mut CpuArea {
+    let teb = current_teb();
+    if teb.is_null() {
+        return core::ptr::null_mut();
+    }
     unsafe {
-        current_teb()
-            .cast::<u8>()
+        teb.cast::<u8>()
             .add(TEB_CPU_AREA_OFFSET)
             .cast::<*mut CpuArea>()
             .read()
@@ -441,6 +559,9 @@ const _: () = {
     assert!(offset_of!(EntryFrame, xmm) == 0x90);
     assert!(size_of::<Arm64EcExtendedContext>() >= 0xcd0);
     assert!(offset_of!(Arm64EcExtendedContext, context) == 0);
+    assert!(align_of::<CacheAlignedAtomicU32>() == 64);
+    assert!(size_of::<CacheAlignedAtomicU32>() == 64);
+    assert!(offset_of!(CacheAlignedAtomicU32, value) == 0);
 };
 
 unsafe extern "C" {
@@ -456,7 +577,13 @@ pub static X64ReturnInstr: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 mod tests {
-    use super::is_executable_protection;
+    use core::mem::{align_of, offset_of, size_of};
+    use core::sync::atomic::Ordering;
+
+    use super::{
+        CacheAlignedAtomicU32, DARWIN_TEB_SELF_OFFSET, is_executable_protection,
+        validate_darwin_teb_candidate,
+    };
 
     #[test]
     fn executable_protection_ignores_modifiers() {
@@ -467,5 +594,40 @@ mod tests {
         for protection in [0, 0x01, 0x02, 0x04, 0x08] {
             assert!(!is_executable_protection(protection));
         }
+    }
+
+    #[test]
+    fn darwin_teb_flag_is_cache_line_aligned_at_offset_zero() {
+        assert_eq!(align_of::<CacheAlignedAtomicU32>(), 64);
+        assert_eq!(size_of::<CacheAlignedAtomicU32>(), 64);
+        assert_eq!(offset_of!(CacheAlignedAtomicU32, value), 0);
+        let flag = CacheAlignedAtomicU32::new(0);
+        assert_eq!(flag.load(Ordering::Relaxed), 0);
+        flag.store(1, Ordering::Release);
+        assert_eq!(flag.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn darwin_teb_candidate_validation_checks_alignment_and_self_pointer() {
+        const TEB: u64 = 0x7ff8_1000;
+        assert!(validate_darwin_teb_candidate(TEB, TEB, |_| {
+            panic!("should not probe memory when expected_teb is known")
+        }));
+        assert!(!validate_darwin_teb_candidate(TEB, TEB + 0x1000, |_| {
+            panic!("should not probe memory when expected_teb mismatches")
+        }));
+        assert!(!validate_darwin_teb_candidate(0, 0, |_| Some(0)));
+        assert!(!validate_darwin_teb_candidate(0, TEB + 0x10, |_| {
+            panic!("misaligned candidate must be rejected before probing")
+        }));
+        assert!(!validate_darwin_teb_candidate(0, u64::MAX - 0x10, |_| {
+            panic!("overflowing/misaligned candidate must be rejected")
+        }));
+        assert!(validate_darwin_teb_candidate(0, TEB, |addr| {
+            assert_eq!(addr, TEB + DARWIN_TEB_SELF_OFFSET);
+            Some(TEB)
+        }));
+        assert!(!validate_darwin_teb_candidate(0, TEB, |_| Some(TEB + 8)));
+        assert!(!validate_darwin_teb_candidate(0, TEB, |_| None));
     }
 }

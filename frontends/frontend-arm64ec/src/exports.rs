@@ -50,6 +50,12 @@ const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const PAGE_WRITABLE_MASK: u32 = 0x04 | 0x08 | 0x40 | 0x80;
 #[unsafe(no_mangle)]
 pub extern "system" fn ProcessInit() -> i32 {
+    // Initialize ntdll and enable Darwin TSD slot 6 before reading CpuArea so
+    // any kernel transition cannot clear x18 underneath early ProcessInit work.
+    if let Err(status) = call_checker::install() {
+        ntdll::debug_print("ProcessInit: call_checker::install failed");
+        return status;
+    }
     let cpu_area = current_cpu_area();
     let sideband_offered = if !cpu_area.is_null() {
         let raw = unsafe { eflags_sideband::exchange_slot(cpu_area, 0) };
@@ -57,10 +63,6 @@ pub extern "system" fn ProcessInit() -> i32 {
     } else {
         false
     };
-    if let Err(status) = call_checker::install() {
-        ntdll::debug_print("ProcessInit: call_checker::install failed");
-        return status;
-    }
     let process = process::initialize();
     Cross86Telemetry.set_enabled(process.telemetry_enabled);
     if process.exception_dispatcher == 0 {

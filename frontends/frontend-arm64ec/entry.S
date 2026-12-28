@@ -101,8 +101,26 @@ DispatchJump:
 RetToEntryThunk:
   mov x9, lr
 
+// On Darwin under Wine, XNU clears x18 across kernel transitions and Wine
+// stores the TEB in pthread TSD slot 6 ([(tpidrro_el0 & ~7) + 0x30]).
+// On native Windows ARM64 and Linux Wine, UseDarwinTebSlot6 stays 0 so x18 is
+// read directly and tpidrro_el0 is never dereferenced.
+.macro load_teb_field reg, wreg, offset
+  adrp \reg, UseDarwinTebSlot6
+  ldr \wreg, [\reg, :lo12:UseDarwinTebSlot6]
+  cbnz \wreg, 991f
+  ldr \reg, [x18, #\offset]
+  b 992f
+991:
+  mrs \reg, tpidrro_el0
+  and \reg, \reg, #0xfffffffffffffff8
+  ldr \reg, [\reg, #0x30]
+  ldr \reg, [\reg, #\offset]
+992:
+.endm
+
 cross86_check_target:
-  ldr x16, [x18, #0x60]
+  load_teb_field x16, w16, 0x60
   ldr x16, [x16, #0x368]
   lsr x17, x9, #15
   and x17, x17, #0x1fffffffffff8
@@ -116,7 +134,7 @@ cross86_dispatch_bitmap_load:
 
 .global cross86_arm64ec_dynamic_transfer
 cross86_arm64ec_dynamic_transfer:
-  ldr x12, [x18, #0x60]
+  load_teb_field x12, w12, 0x60
   ldr x12, [x12, #0x368]
   lsr x16, x13, #15
   and x16, x16, #0x1fffffffffff8
@@ -167,7 +185,7 @@ ExitToX64:
 
 ec_entry cross86_arm64ec_enter
   mrs x6, nzcv
-  ldr x15, [x18, #0x1788]
+  load_teb_field x15, w15, 0x1788
 cross86_enter_cookie:
   ldr x28, [x15, #0x30]
   cbz x28, cross86_regular_entry
@@ -309,7 +327,7 @@ cross86_regular_entry:
 
 .global BeginSimulation
 BeginSimulation:
-  ldr x17, [x18, #0x1788]
+  load_teb_field x17, w17, 0x1788
   mov w16, #1
   strb w16, [x17]
   ldr x16, [x17, #0x8]
@@ -329,7 +347,7 @@ cross86_dispatch_result:
   cmp x1, #2
   b.ne cross86_dispatch_finished
   mov x19, sp
-  ldr x20, [x18, #0x1788]
+  load_teb_field x20, w20, 0x1788
   mov x1, x0
   ldr x2, [x20, #0x30]
   mov x0, x1
@@ -347,7 +365,7 @@ cross86_dispatch_finished:
 
 .global cross86_arm64ec_native_exit
 cross86_arm64ec_native_exit:
-  ldr x17, [x18, #0x1788]
+  load_teb_field x17, w17, 0x1788
   ldr x16, [sp, #240]
   cbnz x16, 1f
   mov x16, sp
@@ -372,7 +390,7 @@ cross86_arm64ec_native_exit:
   b cross86_exit_to_ec
 
 cross86_restore_context:
-  ldr x17, [x18, #0x1788]
+  load_teb_field x17, w17, 0x1788
   ldr x15, [x17, #0x30]
   ldr x16, [x15, #GUEST_GPRS + 0x20]
   ldp x8, x0, [x15, #GUEST_GPRS + 0x00]
@@ -426,7 +444,7 @@ cross86_restore_frame:
   ldp q14, q15, [x15, #0x170]
 
 cross86_finish_restore:
-  ldr x17, [x18, #0x1788]
+  load_teb_field x17, w17, 0x1788
   strb wzr, [x17]
   ldr x17, [x17, #0x20]
   ldr w17, [x17]
