@@ -12,7 +12,9 @@ use super::super::allocation::Location;
 use super::super::condition::Cond;
 use super::super::output::CompiledBlockEntry;
 use super::super::scratch::BufferPool;
-use super::super::selection::{BitSlice, constant_compare, upper_bits_are_zero, zero_test};
+use super::super::selection::{
+    BitSlice, constant_compare, constant_slice_value, upper_bits_are_zero, zero_test,
+};
 use super::super::{CompileError, CompiledExit, CompiledExitTarget, LoweringSite, StateBindings};
 use super::Emitter;
 use super::copies::ParallelCopy;
@@ -296,9 +298,21 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
         next: Option<BlockId>,
     ) -> Result<(), CompileError> {
         let branch = match condition {
-            aarch64_ir::BranchCondition::Value(value) => Branch::NonZero(
-                self.branch_test(BitSlice::direct(self.emitter.superblock, value)?)?,
-            ),
+            aarch64_ir::BranchCondition::Value(value) => {
+                if let Some(constant) = constant_slice_value(self.emitter.superblock, value) {
+                    let taken_branch = constant != 0;
+                    return self.emit_constant_target(
+                        block,
+                        taken_branch,
+                        terminator,
+                        if taken_branch { taken } else { skipped },
+                        next,
+                    );
+                }
+                Branch::NonZero(
+                    self.branch_test(BitSlice::direct(self.emitter.superblock, value)?)?,
+                )
+            }
             aarch64_ir::BranchCondition::Constant(value) => {
                 return self.emit_constant_target(
                     block,
@@ -630,7 +644,18 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
                 (register, true)
             }
             Some(Location::Vector(_)) => return Err(CompileError::UnsupportedType(ty)),
-            None => return Err(CompileError::InvalidValue(value)),
+            None => match super::integer::immediate(self.emitter.superblock, value) {
+                Some(raw) => {
+                    let mut scratch = self.emitter.config.gprs.scratch;
+                    let register = scratch
+                        .take_first()
+                        .ok_or_else(CompileError::insufficient_scratch)?;
+                    let width = super::integer::width(ty)?;
+                    super::integer::emit_constant(&mut self.emitter.writer, width, register, raw)?;
+                    (register, true)
+                }
+                None => return Err(CompileError::InvalidValue(value)),
+            },
         };
         let value_bits = ty.bit_width().unwrap_or(32) as u8;
         let direct = slice.lsb() == 0

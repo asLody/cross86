@@ -1534,8 +1534,8 @@ fn parse_hex_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        out.push(parse_hex_byte(pair[0], pair[1])?);
+    for &[hi, lo] in bytes.as_chunks::<2>().0 {
+        out.push(parse_hex_byte(hi, lo)?);
     }
     Some(out)
 }

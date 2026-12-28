@@ -518,14 +518,10 @@ fn fault_addr_matches(
     match guest_mode {
         GuestMode::X86_64 => {
             let stack_size = TEST_STACK_SIZE as u64;
-            if reference.fault_addr <= stack_size
+            reference.fault_addr <= stack_size
                 && cross86.fault_addr >= TEST_STACK_BASE_X64
                 && cross86.fault_addr <= TEST_STACK_BASE_X64 + stack_size
                 && TEST_STACK_BASE_X64 + reference.fault_addr == cross86.fault_addr
-            {
-                return true;
-            }
-            false
         }
         GuestMode::X86 => false,
     }

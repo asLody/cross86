@@ -768,7 +768,9 @@ impl SharedEntry {
         let mut source_cursor = layout.source_bytes.start;
         let mut previous_end = 0_u64;
         for (index, header_bytes) in payload[layout.source_headers]
-            .chunks_exact(size_of::<SourceHeader>())
+            .as_chunks::<{ size_of::<SourceHeader>() }>()
+            .0
+            .iter()
             .enumerate()
         {
             let header = SourceHeader::ref_from_bytes(header_bytes)
@@ -845,7 +847,10 @@ impl SharedEntry {
         if digest != self.artifact_digest() {
             return Err(SharedImageError::InvalidEntry);
         }
-        for record_bytes in private_relocations.chunks_exact(size_of::<RelocationRecord>()) {
+        for record_bytes in private_relocations
+            .as_chunks::<{ size_of::<RelocationRecord>() }>()
+            .0
+        {
             let record = RelocationRecord::ref_from_bytes(record_bytes)
                 .map_err(|_| SharedImageError::InvalidEntry)?;
             if record.reserved != [0; 2] || record.register >= 31 {
@@ -884,7 +889,10 @@ impl SharedEntry {
     fn validate_relocations(&self) -> Result<(), SharedImageError> {
         let (payload, layout) = self.layout()?;
         let code_word_count = layout.code.len() / size_of::<u32>();
-        for record_bytes in payload[layout.relocations].chunks_exact(size_of::<RelocationRecord>()) {
+        for record_bytes in payload[layout.relocations]
+            .as_chunks::<{ size_of::<RelocationRecord>() }>()
+            .0
+        {
             let record = RelocationRecord::ref_from_bytes(record_bytes)
                 .map_err(|_| SharedImageError::InvalidEntry)?;
             let word_offset = record.word_offset.get() as usize;

@@ -914,8 +914,8 @@ impl GuestState {
     pub(super) fn ymm_high_zero_mask(&self) -> u16 {
         let mut mask = self.ymm_high_known_zero;
         if let Some(zero) = self.zero_vector {
-            for index in 0..16 {
-                if self.ymm_high[index] == Some(zero) {
+            for (index, &entry) in self.ymm_high.iter().enumerate() {
+                if entry == Some(zero) {
                     mask |= 1 << index;
                 }
             }

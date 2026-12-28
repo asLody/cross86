@@ -380,7 +380,11 @@ pub(super) fn visit_terminator_inputs(
             skipped,
         } => {
             match condition {
-                BranchCondition::Value(value) => push!(value),
+                BranchCondition::Value(value) => {
+                    if constant_slice_value(superblock, value).is_none() {
+                        push!(value);
+                    }
+                }
                 BranchCondition::Compare {
                     lhs,
                     rhs,
@@ -1039,6 +1043,16 @@ pub(super) fn narrow_store_input(
     )
 }
 
+/// Evaluates a scalar value whose resolved bit slice is backed by an immediate.
+pub(super) fn constant_slice_value(superblock: &SuperBlock, value: ValueId) -> Option<u64> {
+    let slice = BitSlice::direct(superblock, value)
+        .ok()?
+        .resolve_views(superblock, true)
+        .ok()?;
+    let raw = immediate_value(superblock, slice.value())? as u64;
+    Some((raw >> slice.lsb()) & bit_mask(slice.bits()))
+}
+
 /// Returns the bit slice consumed by an equality comparison against zero.
 ///
 /// Both allocation and branch lowering use this query so an absorbed extract
@@ -1051,14 +1065,18 @@ pub(super) fn zero_test(
 ) -> Result<Option<BitSlice>, CompileError> {
     let value = match condition {
         NzcvCondition::Equal | NzcvCondition::NotEqual
-            if immediate_value(superblock, rhs) == Some(0) =>
+            if constant_slice_value(superblock, rhs) == Some(0) =>
         {
-            immediate_value(superblock, lhs).is_none().then_some(lhs)
+            constant_slice_value(superblock, lhs)
+                .is_none()
+                .then_some(lhs)
         }
         NzcvCondition::Equal | NzcvCondition::NotEqual
-            if immediate_value(superblock, lhs) == Some(0) =>
+            if constant_slice_value(superblock, lhs) == Some(0) =>
         {
-            immediate_value(superblock, rhs).is_none().then_some(rhs)
+            constant_slice_value(superblock, rhs)
+                .is_none()
+                .then_some(rhs)
         }
         _ => None,
     };
@@ -1074,8 +1092,8 @@ pub(super) fn constant_compare(
     rhs: ValueId,
     condition: NzcvCondition,
 ) -> Option<bool> {
-    let lhs = immediate_value(superblock, lhs)?;
-    let rhs = immediate_value(superblock, rhs)?;
+    let lhs = constant_slice_value(superblock, lhs)?;
+    let rhs = constant_slice_value(superblock, rhs)?;
     match condition {
         NzcvCondition::Equal => Some(lhs == rhs),
         NzcvCondition::NotEqual => Some(lhs != rhs),
@@ -1872,6 +1890,71 @@ mod tests {
             shifted_zero_test(&superblock, bits_trunc, mask3, 8)
                 .unwrap_or_else(|error| panic!("shifted_zero_test must succeed: {error:?}")),
             Some((raw, true, 0x3_0000_0000_00))
+        );
+    }
+
+    #[test]
+    fn constant_slice_folds_extracted_and_truncated_immediates() {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)
+            .unwrap_or_else(|error| panic!("builder must initialize: {error:?}"));
+        let entry = builder.entry();
+        let source = builder
+            .add_source(GuestSource::new(0x1000))
+            .unwrap_or_else(|error| panic!("source must fit: {error:?}"));
+        let (live, zero_byte, nonzero_byte, zero_trunc, zero_imm) = {
+            let mut block = builder
+                .block(entry)
+                .unwrap_or_else(|error| panic!("entry must open: {error:?}"));
+            let live = block
+                .read_state(source, Type::I64, StateSlot::Gpr(0))
+                .unwrap_or_else(|error| panic!("read_state must build: {error:?}"));
+            let imm = block
+                .immediate(source, Type::I64, 0x00ab_00cd_u64)
+                .unwrap_or_else(|error| panic!("imm must build: {error:?}"));
+            let zero_byte = block
+                .extract(source, imm, Type::I8, 1)
+                .unwrap_or_else(|error| panic!("zero_byte must build: {error:?}"));
+            let nonzero_byte = block
+                .extract(source, imm, Type::I8, 2)
+                .unwrap_or_else(|error| panic!("nonzero_byte must build: {error:?}"));
+            let high_zero = block
+                .immediate(source, Type::I64, 0x0000_0001_0000_0000_u64)
+                .unwrap_or_else(|error| panic!("high_zero must build: {error:?}"));
+            let zero_trunc = block
+                .truncate(source, high_zero, Type::I32)
+                .unwrap_or_else(|error| panic!("zero_trunc must build: {error:?}"));
+            let zero_imm = block
+                .immediate(source, Type::I8, 0)
+                .unwrap_or_else(|error| panic!("zero_imm must build: {error:?}"));
+            block
+                .exit(Some(source), ExitReason::Return, ExitTarget::None)
+                .unwrap_or_else(|error| panic!("exit must close: {error:?}"));
+            (live, zero_byte, nonzero_byte, zero_trunc, zero_imm)
+        };
+        let superblock = builder
+            .finish()
+            .unwrap_or_else(|error| panic!("superblock must verify: {error:?}"));
+
+        assert_eq!(constant_slice_value(&superblock, zero_byte), Some(0));
+        assert_eq!(constant_slice_value(&superblock, nonzero_byte), Some(0xab));
+        assert_eq!(constant_slice_value(&superblock, zero_trunc), Some(0));
+        assert_eq!(
+            constant_compare(&superblock, nonzero_byte, zero_imm, NzcvCondition::NotEqual),
+            Some(true)
+        );
+        assert_eq!(
+            constant_compare(&superblock, zero_byte, zero_imm, NzcvCondition::Equal),
+            Some(true)
+        );
+        assert_eq!(
+            zero_test(&superblock, nonzero_byte, zero_imm, NzcvCondition::Equal)
+                .unwrap_or_else(|error| panic!("zero_test must succeed: {error:?}")),
+            None
+        );
+        assert!(
+            zero_test(&superblock, live, zero_trunc, NzcvCondition::Equal)
+                .unwrap_or_else(|error| panic!("zero_test must succeed: {error:?}"))
+                .is_some()
         );
     }
 }

@@ -147,8 +147,8 @@ impl Literal {
                 writer.emit_word((value >> 32) as u32)?;
             }
             Self::U128(value) => {
-                for word in value.chunks_exact(4) {
-                    writer.emit_word(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))?;
+                for word in value.as_chunks::<4>().0 {
+                    writer.emit_word(u32::from_le_bytes(*word))?;
                 }
             }
         }

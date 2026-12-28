@@ -63,12 +63,22 @@ impl NamedPipeConnector {
     }
 
     fn reserve_mapping(&self, bytes: usize) -> Option<MappingReservation> {
-        self.mapped_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|&total| total <= MAX_MAPPED_CACHE_BYTES)
-            })
-            .ok()?;
+        let mut used = self.mapped_bytes.load(Ordering::Acquire);
+        loop {
+            let total = used.checked_add(bytes)?;
+            if total > MAX_MAPPED_CACHE_BYTES {
+                return None;
+            }
+            match self.mapped_bytes.compare_exchange_weak(
+                used,
+                total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
+        }
         Some(MappingReservation {
             usage: Arc::clone(&self.mapped_bytes),
             bytes,

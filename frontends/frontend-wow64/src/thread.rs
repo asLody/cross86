@@ -73,12 +73,19 @@ impl Drop for SuspendDeferGuard<'_> {
 
 impl SuspendState {
     fn try_defer(&self) -> Option<SuspendDeferGuard<'_>> {
-        self.0
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
-                (state != PAUSE_REQUESTED).then_some(state + DEFER_UNIT)
-            })
-            .ok()
-            .map(|_| SuspendDeferGuard(&self.0))
+        let mut state = self.0.load(Ordering::Relaxed);
+        while state != PAUSE_REQUESTED {
+            match self.0.compare_exchange_weak(
+                state,
+                state + DEFER_UNIT,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(SuspendDeferGuard(&self.0)),
+                Err(actual) => state = actual,
+            }
+        }
+        None
     }
 
     fn defer(&self) -> SuspendDeferGuard<'_> {
@@ -91,14 +98,19 @@ impl SuspendState {
     }
 
     fn enter_guest(&self) {
-        while self
-            .0
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
-                (state != PAUSE_REQUESTED && state & GUEST_ACTIVE == 0)
-                    .then_some(state | GUEST_ACTIVE)
-            })
-            .is_err()
-        {
+        loop {
+            let mut state = self.0.load(Ordering::Relaxed);
+            while state != PAUSE_REQUESTED && state & GUEST_ACTIVE == 0 {
+                match self.0.compare_exchange_weak(
+                    state,
+                    state | GUEST_ACTIVE,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => state = actual,
+                }
+            }
             ntdll::delay(0);
         }
     }

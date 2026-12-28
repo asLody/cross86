@@ -221,7 +221,7 @@ impl ModuleMetadata {
         // The same bytes as one update per offset, in fewer calls.
         let mut offsets = [0_u8; CHUNK_ACCESSES * 8];
         for chunk in self.accesses.chunks(CHUNK_ACCESSES) {
-            for (bytes, &address) in offsets.chunks_exact_mut(8).zip(chunk) {
+            for (bytes, &address) in offsets.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
                 bytes.copy_from_slice(&(address - self.mapping.start).to_le_bytes());
             }
             hasher.update(&offsets[..chunk.len() * 8]);
@@ -649,8 +649,8 @@ fn pe_volatile_metadata(mapping: AddressRange) -> PeMetadata {
 
     let image_size = mapping.end - mapping.start;
     let mut accesses = Vec::with_capacity(access_size / 4);
-    for chunk in access_bytes.chunks_exact(4) {
-        let rva = u32::from_le_bytes(chunk.try_into().unwrap_or_else(|_| unreachable!())) as u64;
+    for chunk in access_bytes.as_chunks::<4>().0 {
+        let rva = u32::from_le_bytes(*chunk) as u64;
         if rva >= image_size
             || accesses
                 .last()
@@ -662,11 +662,9 @@ fn pe_volatile_metadata(mapping: AddressRange) -> PeMetadata {
     }
 
     let mut valid_ranges = Vec::with_capacity(ranges_size / 8);
-    for chunk in range_bytes.chunks_exact(8) {
-        let start_rva =
-            u32::from_le_bytes(chunk[..4].try_into().unwrap_or_else(|_| unreachable!())) as u64;
-        let size =
-            u32::from_le_bytes(chunk[4..].try_into().unwrap_or_else(|_| unreachable!())) as u64;
+    for chunk in range_bytes.as_chunks::<8>().0 {
+        let start_rva = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
         let Some(end_rva) = start_rva.checked_add(size) else {
             return PeMetadata::Invalid;
         };

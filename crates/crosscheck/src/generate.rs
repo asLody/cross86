@@ -2501,7 +2501,12 @@ fn build_targeted_gather_alias_case(
         let offset = (lane & 3) * 4;
         half[offset..offset + 4].copy_from_slice(&bytes);
     }
-    for (index, chunk) in request.mem_init[..32].chunks_exact_mut(4).enumerate() {
+    for (index, chunk) in request.mem_init[..32]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let value = 0xa55a_3cc3_u32 ^ (index as u32).wrapping_mul(0x0101_0101);
         chunk.copy_from_slice(&value.to_le_bytes());
     }
@@ -6639,10 +6644,7 @@ fn build_targeted_atomic_memory_case(
 
     let variant = variants[rng.random_range(0..variants.len())];
     let mut instructions = vec![load_guest_addr(guest_mode, mem_base, target_addr)?];
-    let seed_value;
-    let atomic_index;
-
-    match variant {
+    let (seed_value, atomic_index) = match variant {
         AtomicFocusKind::Xadd(width) => {
             let mut inst = match width {
                 AtomicFocusWidth::W8 => Instruction::with2(
@@ -6670,8 +6672,7 @@ fn build_targeted_atomic_memory_case(
             inst.set_has_lock_prefix(true);
             instructions.push(inst);
             instructions.push(Instruction::with1(Code::Sete_rm8, Register::DL).ok()?);
-            seed_value = random_atomic_focus_value(rng, width);
-            atomic_index = (1, width);
+            (random_atomic_focus_value(rng, width), (1, width))
         }
         AtomicFocusKind::Cmpxchg(width) => {
             let compare_value = random_atomic_focus_value(rng, width);
@@ -6722,14 +6723,14 @@ fn build_targeted_atomic_memory_case(
             instructions.push(Instruction::with1(Code::Sete_rm8, Register::DL).ok()?);
 
             let should_match = rng.random::<bool>();
-            seed_value = if should_match {
+            let seed_value = if should_match {
                 compare_value
             } else {
                 compare_value.wrapping_add(1) & width.mask()
             };
-            atomic_index = (2, width);
+            (seed_value, (2, width))
         }
-    }
+    };
 
     let encoded = encode_generated_instructions_for_mode(guest_mode, &instructions)?;
     let decoded = decode_program_for_mode(guest_mode, &encoded)?;
@@ -7924,9 +7925,7 @@ fn build_targeted_utf8_simd_count_case(
     request.xmm[5] = [0; VECTOR_REG_SIZE];
     request.xmm[6] = [0xbf, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     request.xmm[7] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
-    for idx in 0..=7 {
-        request.ymm_hi[idx] = [0; VECTOR_REG_SIZE];
-    }
+    request.ymm_hi[..=7].fill([0; VECTOR_REG_SIZE]);
     rebuild_case_from_request(request, base_case.instructions, CaseKind::FocusedSequence)
 }
 
@@ -10412,12 +10411,12 @@ fn apply_trace_state_profile(
                 *register = EDGES[index % EDGES.len()];
             }
             for (index, vector) in request.xmm.iter_mut().enumerate() {
-                for (lane, bytes) in vector.chunks_exact_mut(8).enumerate() {
+                for (lane, bytes) in vector.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     bytes.copy_from_slice(&EDGES[(index + lane) % EDGES.len()].to_le_bytes());
                 }
             }
             for (index, vector) in request.ymm_hi.iter_mut().enumerate() {
-                for (lane, bytes) in vector.chunks_exact_mut(8).enumerate() {
+                for (lane, bytes) in vector.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     bytes.copy_from_slice(
                         &EDGES[(index + lane + request.xmm.len()) % EDGES.len()].to_le_bytes(),
                     );

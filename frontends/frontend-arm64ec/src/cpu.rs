@@ -2,8 +2,9 @@ use backend_aarch64::HostFeatures;
 use backend_aarch64::cpuid::CpuidTable;
 
 const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
-const PROCESSOR_LEVEL: u16 = 21;
-const PROCESSOR_REVISION: u16 = 1;
+// Matches CPUID(1).EAX family/model/stepping (Family 6, Model 0xA6, Stepping 1).
+const PROCESSOR_LEVEL: u16 = 6;
+const PROCESSOR_REVISION: u16 = 0xA601;
 const PF_COMPARE_EXCHANGE_DOUBLE: u32 = 2;
 const PF_MMX_INSTRUCTIONS_AVAILABLE: u32 = 3;
 const PF_XMMI_INSTRUCTIONS_AVAILABLE: u32 = 6;
@@ -202,8 +203,8 @@ mod tests {
             };
             ProcessorInfo::from_cpuid(&cpuid).update(&mut info);
             assert_eq!(info.maximum_processors, expected, "cores={cores}");
-            assert_eq!(info.level, 21);
-            assert_eq!(info.revision, 1);
+            assert_eq!(info.level, 6);
+            assert_eq!(info.revision, 0xA601);
         }
     }
 }
