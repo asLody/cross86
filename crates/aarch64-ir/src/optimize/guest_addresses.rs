@@ -202,15 +202,22 @@ fn fold_memory_offset(superblock: &mut SuperBlock, inst: InstId, instruction: In
 /// of its canonical SSA value (including through zero-code aliases) across all
 /// instructions, terminators, exit state writes, flag recoveries, and branch flags
 /// is a `LoadMem` or `LoadSignedMem` with `base == index` whose effective access
-/// range lies strictly within `0x7ffe_0000..=0x7ffe_1000`.
+/// range lies strictly within `0x7ffe_0000..=0x7ffe_1000`. Redirected definitions
+/// are rewritten unconditionally to `Opcode::Immediate` so host mirror addresses
+/// are never emitted as relocatable guest-image pointers. 32-bit `GuestMode::X86`
+/// accesses and shared constants escaping via `exit_state_writes` or other uses
+/// are conservatively left unrewritten.
 ///
-/// Returns immediately if `mirror_base` would overflow or overlap the canonical
-/// `KUSER_SHARED_DATA` page.
+/// Returns immediately if `mirror_base` is zero, is not 4 KiB-aligned, would
+/// overflow, or would overlap the canonical `KUSER_SHARED_DATA` page.
 pub fn redirect_kuser_shared_data(superblock: &mut SuperBlock, mirror_base: u64) {
     const KUSER_START: u64 = 0x7ffe_0000;
     const KUSER_SIZE: u64 = 0x1000;
     const KUSER_END: u64 = KUSER_START + KUSER_SIZE;
 
+    if mirror_base == 0 || !mirror_base.is_multiple_of(KUSER_SIZE) {
+        return;
+    }
     let Some(mirror_end) = mirror_base.checked_add(KUSER_SIZE) else {
         return;
     };
@@ -219,7 +226,7 @@ pub fn redirect_kuser_shared_data(superblock: &mut SuperBlock, mirror_base: u64)
     }
 
     let valid_kuser_load =
-        |instruction: &Instruction| -> Option<(InstId, crate::ValueId, Opcode, u64)> {
+        |instruction: &Instruction| -> Option<(InstId, crate::ValueId, u64)> {
             if !matches!(instruction.opcode(), Opcode::LoadMem | Opcode::LoadSignedMem) {
                 return None;
             }
@@ -265,14 +272,13 @@ pub fn redirect_kuser_shared_data(superblock: &mut SuperBlock, mirror_base: u64)
             if effective < KUSER_START || effective.checked_add(bytes)? > KUSER_END {
                 return None;
             }
-            Some((def_inst, canonical, def_instruction.opcode(), base_addr))
+            Some((def_inst, canonical, base_addr))
         };
 
-    let mut candidates: alloc::vec::Vec<(InstId, crate::ValueId, Opcode, u64)> =
-        alloc::vec::Vec::new();
+    let mut candidates: alloc::vec::Vec<(InstId, crate::ValueId, u64)> = alloc::vec::Vec::new();
     for instruction in superblock.instructions.as_slice() {
         if let Some(cand) = valid_kuser_load(instruction)
-            && !candidates.iter().any(|(_, val, _, _)| *val == cand.1)
+            && !candidates.iter().any(|(_, val, _)| *val == cand.1)
         {
             candidates.push(cand);
         }
@@ -287,7 +293,7 @@ pub fn redirect_kuser_shared_data(superblock: &mut SuperBlock, mirror_base: u64)
     let mut disqualified = alloc::vec![false; candidates.len()];
     let mut disqualify = |value: crate::ValueId| {
         if let Some(canonical) = superblock.resolve_alias(value) {
-            for (idx, (_, cand_val, _, _)) in candidates.iter().enumerate() {
+            for (idx, (_, cand_val, _)) in candidates.iter().enumerate() {
                 if *cand_val == canonical {
                     disqualified[idx] = true;
                 }
@@ -326,7 +332,7 @@ pub fn redirect_kuser_shared_data(superblock: &mut SuperBlock, mirror_base: u64)
     }
 
     for instruction in superblock.instructions.as_slice() {
-        let valid_load_val = valid_kuser_load(instruction).map(|(_, val, _, _)| val);
+        let valid_load_val = valid_kuser_load(instruction).map(|(_, val, _)| val);
         if let Some(operands) = superblock.instruction_operands(instruction) {
             for &op in operands {
                 let Some(canonical) = superblock.resolve_alias(op) else {
@@ -335,7 +341,7 @@ pub fn redirect_kuser_shared_data(superblock: &mut SuperBlock, mirror_base: u64)
                 if valid_load_val == Some(canonical) {
                     continue;
                 }
-                for (idx, (_, cand_val, _, _)) in candidates.iter().enumerate() {
+                for (idx, (_, cand_val, _)) in candidates.iter().enumerate() {
                     if *cand_val == canonical {
                         disqualified[idx] = true;
                     }
@@ -344,10 +350,13 @@ pub fn redirect_kuser_shared_data(superblock: &mut SuperBlock, mirror_base: u64)
         }
     }
 
-    for ((def_inst, _, opcode, base_addr), bad) in candidates.into_iter().zip(disqualified) {
+    for ((def_inst, canonical, base_addr), bad) in candidates.into_iter().zip(disqualified) {
         if !bad {
-            superblock.instructions[def_inst]
-                .replace_opcode(opcode, mirror_base + (base_addr - KUSER_START));
+            superblock.instructions[def_inst].replace_opcode(
+                Opcode::Immediate,
+                mirror_base + (base_addr - KUSER_START),
+            );
+            superblock.values[canonical].mark_immediate();
         }
     }
 
@@ -781,9 +790,14 @@ mod tests {
         let (unscaled_inst, _) = ir.defining_instruction(unscaled_raw).unwrap();
         let (next_inst, _) = ir.defining_instruction(next).unwrap();
         assert_eq!(ir.instruction(imm_inst).unwrap().aux(), MIRROR + 0x308);
+        assert_eq!(ir.instruction(guest_inst).unwrap().opcode(), Opcode::Immediate);
         assert_eq!(ir.instruction(guest_inst).unwrap().aux(), MIRROR);
+        let guest_val = ir.value(guest_base).unwrap();
+        assert!(guest_val.is_immediate());
+        assert!(!guest_val.is_guest_address());
         assert_eq!(ir.instruction(signed_inst).unwrap().aux(), MIRROR + 0xffc);
         assert_eq!(ir.instruction(unscaled_inst).unwrap().aux(), MIRROR + 0x4);
+        assert_eq!(ir.instruction(next_inst).unwrap().opcode(), Opcode::GuestAddress);
         assert_eq!(ir.instruction(next_inst).unwrap().aux(), 0x1008);
         crate::verify(&ir).unwrap();
 
@@ -1105,7 +1119,17 @@ mod tests {
 
     #[test]
     fn rejects_overlapping_or_overflowing_mirror_base() {
-        for invalid_mirror in [0x7ffe_0000, 0x7ffe_0800, 0x7ffd_f800, u64::MAX - 0x100] {
+        for invalid_mirror in [
+            0,
+            0x1_7ffe_0001,
+            0x1_7ffe_0004,
+            0x1_7ffe_0fff,
+            0x7ffe_0000,
+            0x7ffe_0800,
+            0x7ffd_f800,
+            u64::MAX - 0xfff,
+            u64::MAX - 0x100,
+        ] {
             let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
             let source = builder.add_source(GuestSource::new(0x1000)).unwrap();
             let mut block = builder.block(builder.entry()).unwrap();
