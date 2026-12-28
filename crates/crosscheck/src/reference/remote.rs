@@ -460,9 +460,7 @@ impl ReferenceRunner for RemoteRunner {
                 response.mxcsr = model.canonicalize(response.mxcsr);
             }
             if !probe.features.contains(X86Features::AVX) {
-                for reg in &mut response.ymm_hi {
-                    *reg = [0; runtime::context::VECTOR_REG_SIZE];
-                }
+                response.ymm_hi.fill([0; runtime::context::VECTOR_REG_SIZE]);
             }
         }
     }

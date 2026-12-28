@@ -561,8 +561,10 @@ fn load_image_exports(image: u64) -> Option<alloc::sync::Arc<[(u32, u32)]>> {
 
     let mut pairs = alloc::vec::Vec::with_capacity(names);
     for (ord_chunk, name_chunk) in ord_bytes
-        .chunks_exact(2)
-        .zip(name_bytes.chunks_exact(4))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(name_bytes.as_chunks::<4>().0)
     {
         let ordinal = usize::from(u16::from_le_bytes([ord_chunk[0], ord_chunk[1]]));
         let Some(func_offset) = ordinal.checked_mul(4) else {
@@ -647,13 +649,26 @@ fn lookup_leaf_export(address: u64) -> Option<(bool, [u8; 16])> {
     first_prefix.map(|prefix| (false, prefix))
 }
 
+fn take_leaf_log_budget() -> bool {
+    let mut budget = LEAF_LOG_BUDGET.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = budget.checked_sub(1) else {
+            return false;
+        };
+        match LEAF_LOG_BUDGET.compare_exchange_weak(
+            budget,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => budget = actual,
+        }
+    }
+}
+
 fn log_leaf_accept(address: u64, body: u64, name_prefix: [u8; 16]) {
-    if LEAF_LOG_BUDGET
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
-            budget.checked_sub(1)
-        })
-        .is_err()
-    {
+    if !take_leaf_log_budget() {
         return;
     }
     let name_lo = u64::from_le_bytes([
@@ -680,12 +695,7 @@ fn log_leaf_accept(address: u64, body: u64, name_prefix: [u8; 16]) {
 }
 
 fn log_leaf_rejection(address: u64, body: u64, diag: LeafDiagnostic, name_prefix: [u8; 16]) {
-    if LEAF_LOG_BUDGET
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
-            budget.checked_sub(1)
-        })
-        .is_err()
-    {
+    if !take_leaf_log_budget() {
         return;
     }
     let name_lo = u64::from_le_bytes([

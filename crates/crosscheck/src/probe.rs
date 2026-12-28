@@ -1487,11 +1487,7 @@ fn probe_small_rotate_zero_count_case(
         {
             return Some(false);
         }
-    if ((response.rflags ^ request.rflags) & PROBED_STATUS_FLAGS_MASK) != 0 {
-        return Some(false);
-    }
-
-    Some(true)
+    Some(((response.rflags ^ request.rflags) & PROBED_STATUS_FLAGS_MASK) == 0)
 }
 
 fn probe_x87_observable_case(

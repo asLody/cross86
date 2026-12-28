@@ -3245,7 +3245,7 @@ fn emit_dispatch_save(words: &mut Vec<u32>) {
         31,
         -HOST_SAVE_SLOTS,
     ));
-    for (pair, registers) in HOST_CALLEE_GPRS[2..].chunks_exact(2).enumerate() {
+    for (pair, registers) in HOST_CALLEE_GPRS[2..].as_chunks::<2>().0.iter().enumerate() {
         words.push(enc::stp_off(
             1,
             registers[0].into(),
@@ -3255,7 +3255,7 @@ fn emit_dispatch_save(words: &mut Vec<u32>) {
                 .unwrap_or_else(|_| unreachable!("callee-save offset fits")),
         ));
     }
-    for (pair, registers) in HOST_CALLEE_VECTORS.chunks_exact(2).enumerate() {
+    for (pair, registers) in HOST_CALLEE_VECTORS.as_chunks::<2>().0.iter().enumerate() {
         words.push(enc::stp_simd_off(
             2,
             registers[0].into(),
@@ -3297,7 +3297,7 @@ fn emit_guest_register_pairs<const LOAD: bool>(words: &mut Vec<u32>) {
         enc::stp_simd_off
     };
     let gpr_base = (GuestContextLayout::GPR_BASE / 8) as i32;
-    for (pair, registers) in JIT_ABI.guest.gprs.chunks_exact(2).enumerate() {
+    for (pair, registers) in JIT_ABI.guest.gprs.as_chunks::<2>().0.iter().enumerate() {
         words.push(gpr_pair(
             1,
             registers[0].into(),
@@ -3307,7 +3307,7 @@ fn emit_guest_register_pairs<const LOAD: bool>(words: &mut Vec<u32>) {
         ));
     }
     let xmm_base = (GuestContextLayout::XMM_BASE / 16) as i32;
-    for (pair, registers) in JIT_ABI.guest.vectors.chunks_exact(2).enumerate() {
+    for (pair, registers) in JIT_ABI.guest.vectors.as_chunks::<2>().0.iter().enumerate() {
         words.push(vector_pair(
             2,
             registers[0].into(),
@@ -3483,7 +3483,7 @@ fn emit_guest_flags_store(words: &mut Vec<u32>, apflg: bool) -> Result<(), Backe
 }
 
 fn emit_host_restore(words: &mut Vec<u32>) {
-    for (pair, registers) in HOST_CALLEE_VECTORS.chunks_exact(2).enumerate() {
+    for (pair, registers) in HOST_CALLEE_VECTORS.as_chunks::<2>().0.iter().enumerate() {
         words.push(enc::ldp_simd_off(
             2,
             registers[0].into(),
@@ -3494,7 +3494,7 @@ fn emit_host_restore(words: &mut Vec<u32>) {
                     .unwrap_or_else(|_| unreachable!("vector-restore offset fits")),
         ));
     }
-    for (pair, registers) in HOST_CALLEE_GPRS[2..].chunks_exact(2).enumerate() {
+    for (pair, registers) in HOST_CALLEE_GPRS[2..].as_chunks::<2>().0.iter().enumerate() {
         words.push(enc::ldp_off(
             1,
             registers[0].into(),

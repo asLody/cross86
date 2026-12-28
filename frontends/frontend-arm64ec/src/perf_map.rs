@@ -37,13 +37,20 @@ pub(crate) fn log_transfer_event(event: &[u8], values: &[u64]) {
     let Some(observer) = PERF_MAP.get().and_then(Option::as_ref) else {
         return;
     };
-    if TRANSFER_EVENT_BUDGET
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |budget| {
-            budget.checked_sub(1)
-        })
-        .is_err()
-    {
-        return;
+    let mut budget = TRANSFER_EVENT_BUDGET.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = budget.checked_sub(1) else {
+            return;
+        };
+        match TRANSFER_EVENT_BUDGET.compare_exchange_weak(
+            budget,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => budget = actual,
+        }
     }
     observer.log_transfer_event(event, values);
 }

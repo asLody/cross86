@@ -49,7 +49,6 @@ aarch64-ir = { path = "crates/aarch64-ir" }
 aarch64-ir-macros = { path = "crates/aarch64-ir-macros" }
 x86-lifter = { path = "crates/x86-lifter" }
 zerocopy = { version = "=0.8.40", default-features = false, features = ["derive"] }
-libc = "=0.2.182"
 
 [profile.dev]
 panic = "abort"
